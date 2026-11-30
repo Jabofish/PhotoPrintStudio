@@ -22,7 +22,9 @@ public partial class MainViewModel
     [ObservableProperty] private int _activeHslChannel = 1;   // 默认选中橙色（肤色最常用）
     [ObservableProperty] private string _estimatedIdHeadInfo = "";
     [ObservableProperty] private string _detectedFaceSummaryText = "";
-    [ObservableProperty] private bool _isAiFramingBusy;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private bool _isAiFramingBusy;
     private CancellationTokenSource? _autoFrameCancellation;
     private CancellationTokenSource? _batchFramingCancellation;
     private readonly Dictionary<string, (CropGeometry Before, CropGeometry After)> _appliedAutoFrames = new();
@@ -271,25 +273,112 @@ public partial class MainViewModel
     }
 
     // === 构图与裁剪 ===
-    public double EditRotationDegrees { get => CurrentEdit?.RotationDegrees ?? 0; set { if (CurrentEdit != null && Math.Abs(CurrentEdit.RotationDegrees - value) > 1e-9) { CurrentEdit.RotationDegrees = value; OnEditMutated(); } } }
-    public double EditZoom { get => CurrentEdit?.Zoom ?? 1.0; set { if (CurrentEdit != null && Math.Abs(CurrentEdit.Zoom - value) > 1e-9) { CurrentEdit.Zoom = value; OnEditMutated(); } } }
-    public double EditPanX { get => CurrentEdit?.PanX ?? 0; set { if (CurrentEdit != null && Math.Abs(CurrentEdit.PanX - value) > 1e-9) { CurrentEdit.PanX = value; OnEditMutated(); } } }
-    public double EditPanY { get => CurrentEdit?.PanY ?? 0; set { if (CurrentEdit != null && Math.Abs(CurrentEdit.PanY - value) > 1e-9) { CurrentEdit.PanY = value; OnEditMutated(); } } }
+    public double EditRotationDegrees
+    {
+        get => CurrentEdit?.RotationDegrees ?? 0;
+        set
+        {
+            double clamped = Math.Clamp(value, -45.0, 45.0);
+            if (CurrentEdit != null && Math.Abs(CurrentEdit.RotationDegrees - clamped) > 1e-9)
+            {
+                CurrentEdit.RotationDegrees = clamped;
+                OnPropertyChanged();
+                NotifyCropPresetIndicatorsChanged();
+                OnEditMutated();
+            }
+        }
+    }
+
+    public double EditZoom
+    {
+        get => CurrentEdit?.Zoom ?? 1.0;
+        set
+        {
+            double clamped = CropGeometryHelper.ClampEditZoom(value);
+            if (CurrentEdit != null && Math.Abs(CurrentEdit.Zoom - clamped) > 1e-9)
+            {
+                CurrentEdit.Zoom = clamped;
+                OnPropertyChanged();
+                NotifyCropPresetIndicatorsChanged();
+                OnEditMutated();
+            }
+        }
+    }
+
+    public double EditPanX
+    {
+        get => CurrentEdit?.PanX ?? 0;
+        set
+        {
+            double clamped = CropGeometryHelper.ClampEditPan(value);
+            if (CurrentEdit != null && Math.Abs(CurrentEdit.PanX - clamped) > 1e-9)
+            {
+                CurrentEdit.PanX = clamped;
+                OnPropertyChanged();
+                NotifyCropPresetIndicatorsChanged();
+                OnEditMutated();
+            }
+        }
+    }
+
+    public double EditPanY
+    {
+        get => CurrentEdit?.PanY ?? 0;
+        set
+        {
+            double clamped = CropGeometryHelper.ClampEditPan(value);
+            if (CurrentEdit != null && Math.Abs(CurrentEdit.PanY - clamped) > 1e-9)
+            {
+                CurrentEdit.PanY = clamped;
+                OnPropertyChanged();
+                NotifyCropPresetIndicatorsChanged();
+                OnEditMutated();
+            }
+        }
+    }
+
     public bool EditFlipHorizontal { get => CurrentEdit?.FlipHorizontal ?? false; set { if (CurrentEdit != null && CurrentEdit.FlipHorizontal != value) { if (_pendingUndoSnapshot == null) PushUndoSnapshot(); CurrentEdit.FlipHorizontal = value; OnPropertyChanged(); OnEditMutated(); } } }
     public bool EditFlipVertical { get => CurrentEdit?.FlipVertical ?? false; set { if (CurrentEdit != null && CurrentEdit.FlipVertical != value) { if (_pendingUndoSnapshot == null) PushUndoSnapshot(); CurrentEdit.FlipVertical = value; OnPropertyChanged(); OnEditMutated(); } } }
-    private LayoutSlot? SelectedFitOverrideSlot => SelectedSlot is { EffectiveFitMode: not null } slot &&
+    private LayoutSlot? SelectedCropSlot => SelectedAsset is { } asset ? ResolvePlacedCropSlot(SelectedSlot, asset.Id) : null;
+    private LayoutSlot? SelectedFitOverrideSlot => SelectedCropSlot is { EffectiveFitMode: not null } slot &&
         slot.PhotoAssetId == SelectedAsset?.Id ? slot : null;
+
+    public FitMode EffectiveFitMode => SelectedFitOverrideSlot?.EffectiveFitMode ?? CurrentEdit?.FitMode ?? FitMode.Cover;
+    public string EditZoomPercentText => $"{Math.Round(EditZoom * 100):0}%";
+
+    public bool IsCropFillPresetActive => IsCropPresetActive(FitMode.Cover);
+    public bool IsCropFitPresetActive => IsCropPresetActive(FitMode.Contain);
+    public bool IsCropFramedPresetActive => IsCropPresetActive(FitMode.Contain, CropGeometryHelper.FramedBorderZoom);
+
+    private bool IsCropPresetActive(FitMode fit, double margin = 1.0)
+    {
+        if (SelectedAsset is not { } item || CurrentEdit is not { } edit) return false;
+        if (EffectiveFitMode != fit) return false;
+        var preset = ComputeCropPreset(item.Asset, edit, fit, margin);
+        return Math.Abs(edit.Zoom - preset.Zoom) < 1e-4 && Math.Abs(edit.PanX - preset.PanX) < 1e-4 &&
+            Math.Abs(edit.PanY - preset.PanY) < 1e-4;
+    }
+
+    private void NotifyCropPresetIndicatorsChanged()
+    {
+        OnPropertyChanged(nameof(EffectiveFitMode));
+        OnPropertyChanged(nameof(IsCoverFitMode));
+        OnPropertyChanged(nameof(EditZoomPercentText));
+        OnPropertyChanged(nameof(IsCropFillPresetActive));
+        OnPropertyChanged(nameof(IsCropFitPresetActive));
+        OnPropertyChanged(nameof(IsCropFramedPresetActive));
+    }
 
     public bool IsCoverFitMode
     {
-        get => (SelectedFitOverrideSlot?.EffectiveFitMode ?? CurrentEdit?.FitMode ?? FitMode.Cover) == FitMode.Cover;
+        get => EffectiveFitMode == FitMode.Cover;
         set
         {
             if (CurrentEdit is not { } edit || IsCoverFitMode == value) return;
             PushUndoSnapshot();
             ApplyFitMode(edit, value ? FitMode.Cover : FitMode.Contain);
             OnEditMutated();
-            OnPropertyChanged(nameof(IsCoverFitMode));
+            NotifyCropPresetIndicatorsChanged();
         }
     }
 
@@ -300,7 +389,7 @@ public partial class MainViewModel
         if (SelectedAsset is { } asset) _appliedAutoFrames.Remove(asset.Id);
     }
 
-    public void OnEditMutated()
+    public void OnEditMutated(bool forceHighQuality = false)
     {
         MarkContinuousEditMutated();
         SyncSelectedPresetToCurrentEdit();
@@ -308,7 +397,7 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(AutoFrameActionText));
         UpdateEstimatedHeadSize();
         UpdateActiveTargetContext();
-        ScheduleRender(preserveContext: true);
+        ScheduleRender(preserveContext: true, forceHighQuality: forceHighQuality);
     }
 
     private static bool IsCurveChannelModified(List<CurvePoint>? pts) =>
@@ -354,7 +443,11 @@ public partial class MainViewModel
     public bool HasCropGeometryEdits => CurrentEdit is { } e && (
         Math.Abs(e.RotationDegrees) > 1e-2 || e.QuarterTurns != 0 ||
         e.FlipHorizontal || e.FlipVertical ||
-        Math.Abs(e.Zoom - 1.0) > 1e-3 || Math.Abs(e.PanX) > 1e-3 || Math.Abs(e.PanY) > 1e-3);
+        Math.Abs(e.Zoom - 1.0) > 1e-3 || Math.Abs(e.PanX) > 1e-3 || Math.Abs(e.PanY) > 1e-3 ||
+        e.FitMode != FitMode.Cover ||
+        (SelectedCropSlot is { } s && (
+            s.FitModeOverride != null || Math.Abs(s.SlotZoom - 1.0) > 1e-3 ||
+            Math.Abs(s.SlotPanX) > 1e-3 || Math.Abs(s.SlotPanY) > 1e-3)));
 
     public bool HasDetailBgEdits => CurrentEdit is { } e && (
         Math.Abs(e.Clarity) > 1e-3 || e.Sharpening > 0.5 || e.SkinSoftening > 0.5 ||
@@ -441,7 +534,7 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(EditPanY));
         OnPropertyChanged(nameof(EditFlipHorizontal));
         OnPropertyChanged(nameof(EditFlipVertical));
-        OnPropertyChanged(nameof(IsCoverFitMode));
+        NotifyCropPresetIndicatorsChanged();
         OnPropertyChanged(nameof(SelectedFormalSuitOption));
         OnPropertyChanged(nameof(IsSuitOverlayActive));
         OnPropertyChanged(nameof(EditSuitScale));
@@ -564,6 +657,169 @@ public partial class MainViewModel
     }
 
     [RelayCommand]
+    private void ApplyCropPresetFill() => ApplyCropPreset(FitMode.Cover, 1.0, "已应用填满构图");
+
+    [RelayCommand]
+    private void ApplyCropPresetFit() => ApplyCropPreset(FitMode.Contain, 1.0, "已完整显示整张照片");
+
+    [RelayCommand]
+    private void ApplyCropPresetFramed() =>
+        ApplyCropPreset(FitMode.Contain, CropGeometryHelper.FramedBorderZoom, "已应用留白构图");
+
+    private void ApplyCropPreset(FitMode fit, double margin, string message)
+    {
+        if (SelectedAsset is not { } selected || CurrentEdit is not { } edit) return;
+        if (IsCropPresetActive(fit, margin))
+        {
+            NotifyCropPresetIndicatorsChanged();
+            return;
+        }
+
+        var preset = ComputeCropPreset(selected.Asset, edit, fit, margin);
+        PushUndoSnapshot();
+        ApplyFitMode(edit, preset.FitMode);
+        (edit.Zoom, edit.PanX, edit.PanY) = (preset.Zoom, preset.PanX, preset.PanY);
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+        ShowToast(message);
+    }
+
+    private (FitMode FitMode, double Zoom, double PanX, double PanY) ComputeCropPreset(
+        PhotoAsset asset, PhotoEditState edit, FitMode fit, double margin)
+    {
+        var (w, h, bleed, slotZoom, slotPanX, slotPanY) = ResolveCurrentCropGeometry();
+        double width = w + 2 * bleed;
+        double height = h + 2 * bleed;
+        return fit == FitMode.Cover
+            ? CropGeometryHelper.ComputeFillPreset(asset.PixelWidth, asset.PixelHeight, edit.QuarterTurns,
+                edit.RotationDegrees, width, height, slotZoom, slotPanX, slotPanY)
+            : CropGeometryHelper.ComputeFitPreset(asset.PixelWidth, asset.PixelHeight, edit.QuarterTurns,
+                edit.RotationDegrees, width, height, margin, slotZoom, slotPanX, slotPanY, bleed);
+    }
+
+    [RelayCommand]
+    private void ApplyCropZoomPreset(double targetZoom)
+    {
+        if (CurrentEdit == null) return;
+        double clamped = CropGeometryHelper.ClampEditZoom(targetZoom);
+        if (Math.Abs(CurrentEdit.Zoom - clamped) < 1e-4) return;
+        PushUndoSnapshot();
+        CurrentEdit.Zoom = clamped;
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+    }
+
+    [RelayCommand]
+    private void StepPhotoZoomIn()
+    {
+        if (CurrentEdit == null) return;
+        double next = CropGeometryHelper.ClampEditZoom(Math.Round(CurrentEdit.Zoom * 1.15, 3));
+        if (Math.Abs(next - CurrentEdit.Zoom) < 1e-4) return;
+        PushUndoSnapshot();
+        CurrentEdit.Zoom = next;
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+    }
+
+    [RelayCommand]
+    private void StepPhotoZoomOut()
+    {
+        if (CurrentEdit == null) return;
+        double next = CropGeometryHelper.ClampEditZoom(Math.Round(CurrentEdit.Zoom / 1.15, 3));
+        if (Math.Abs(next - CurrentEdit.Zoom) < 1e-4) return;
+        PushUndoSnapshot();
+        CurrentEdit.Zoom = next;
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+    }
+
+    [RelayCommand]
+    private void CenterCropPan()
+    {
+        if (SelectedAsset == null || CurrentEdit == null) return;
+        var geom = ResolveCurrentCropGeometry();
+        double targetX = CropGeometryHelper.ClampEditPan(-geom.slotPanX);
+        double targetY = CropGeometryHelper.ClampEditPan(-geom.slotPanY);
+        if (Math.Abs(CurrentEdit.PanX - targetX) < 1e-4 && Math.Abs(CurrentEdit.PanY - targetY) < 1e-4)
+        {
+            ShowToast("画面已居中");
+            return;
+        }
+        PushUndoSnapshot();
+        CurrentEdit.PanX = targetX;
+        CurrentEdit.PanY = targetY;
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+        ShowToast("已将画面正中对齐");
+    }
+
+    [RelayCommand]
+    private void AlignCropPhoto(string? anchor)
+    {
+        if (SelectedAsset == null || CurrentEdit == null || string.IsNullOrWhiteSpace(anchor)) return;
+
+        CropHorizontalAlign? hAlign = anchor switch
+        {
+            "Left" or "TopLeft" or "MiddleLeft" or "BottomLeft" => CropHorizontalAlign.Left,
+            "Right" or "TopRight" or "MiddleRight" or "BottomRight" => CropHorizontalAlign.Right,
+            "CenterH" or "Center" or "TopCenter" or "BottomCenter" => CropHorizontalAlign.Center,
+            _ => null
+        };
+        CropVerticalAlign? vAlign = anchor switch
+        {
+            "Top" or "TopLeft" or "TopCenter" or "TopRight" => CropVerticalAlign.Top,
+            "Bottom" or "BottomLeft" or "BottomCenter" or "BottomRight" => CropVerticalAlign.Bottom,
+            "CenterV" or "Center" or "MiddleLeft" or "MiddleRight" => CropVerticalAlign.Center,
+            _ => null
+        };
+        if (!hAlign.HasValue && !vAlign.HasValue) return;
+
+        var geom = ResolveCurrentCropGeometry();
+        double destW = geom.trimW + geom.bleed * 2.0;
+        double destH = geom.trimH + geom.bleed * 2.0;
+        var (panX, panY) = CropGeometryHelper.ComputeAlignedPan(
+            SelectedAsset.Asset.PixelWidth,
+            SelectedAsset.Asset.PixelHeight,
+            CurrentEdit,
+            EffectiveFitMode,
+            destW,
+            destH,
+            hAlign,
+            vAlign,
+            geom.slotZoom,
+            geom.slotPanX,
+            geom.slotPanY,
+            geom.bleed);
+
+        if (Math.Abs(CurrentEdit.PanX - panX) < 1e-4 && Math.Abs(CurrentEdit.PanY - panY) < 1e-4)
+            return;
+
+        PushUndoSnapshot();
+        CurrentEdit.PanX = panX;
+        CurrentEdit.PanY = panY;
+        OnEditMutated();
+        NotifyAllEditPropertiesChanged();
+    }
+
+    [RelayCommand]
+    private void CycleCropGridMode()
+    {
+        SingleCropGridMode = SingleCropGridMode switch
+        {
+            CropGridMode.RuleOfThirds => CropGridMode.CenterCross,
+            CropGridMode.CenterCross => CropGridMode.Diagonals,
+            CropGridMode.Diagonals => CropGridMode.None,
+            _ => CropGridMode.RuleOfThirds
+        };
+    }
+
+    [RelayCommand]
+    private void SetCropGridMode(CropGridMode mode) => SingleCropGridMode = mode;
+
+    [RelayCommand]
+    private void ToggleCropOverflowPreview() => ShowCropOverflowPreview = !ShowCropOverflowPreview;
+
+    [RelayCommand]
     private void ResetCropGeometry()
     {
         if (CurrentEdit == null || !HasCropGeometryEdits) return;
@@ -575,9 +831,18 @@ public partial class MainViewModel
         CurrentEdit.Zoom = 1.0;
         CurrentEdit.PanX = 0;
         CurrentEdit.PanY = 0;
+        CurrentEdit.FitMode = FitMode.Cover;
+        if (SelectedCropSlot is { } slot && slot.PhotoAssetId == SelectedAsset?.Id)
+        {
+            slot.FitModeOverride = null;
+            slot.SlotZoom = 1.0;
+            slot.SlotPanX = 0.0;
+            slot.SlotPanY = 0.0;
+        }
+        if (SelectedAsset != null) _appliedAutoFrames.Remove(SelectedAsset.Id);
         OnEditMutated();
         NotifyAllEditPropertiesChanged();
-        ShowToast("已重置裁剪与旋转");
+        ShowToast("已重置裁剪、适配模式与旋转");
     }
 
     [RelayCommand]
@@ -1136,7 +1401,7 @@ public partial class MainViewModel
     private (double trimW, double trimH, double bleed, IdPhotoSpec? idSpec, FitMode? fitOverride, double slotZoom, double slotPanX, double slotPanY)
         ResolveTargetSlotGeometry(LayoutSlot? slotSnap, string assetId)
     {
-        LayoutSlot? effectiveSlot = slotSnap;
+        var effectiveSlot = slotSnap;
         if (effectiveSlot == null ||
             (!string.IsNullOrEmpty(effectiveSlot.PhotoAssetId) && effectiveSlot.PhotoAssetId != assetId))
         {
@@ -1162,6 +1427,36 @@ public partial class MainViewModel
         return (100.0, 140.0, 0.0, null, null, 1.0, 0.0, 0.0);
     }
 
+    private LayoutSlot? ResolvePlacedCropSlot(LayoutSlot? selected, string assetId) =>
+        selected?.PhotoAssetId == assetId ? selected : ActiveSheet?.Slots.FirstOrDefault(s => s.PhotoAssetId == assetId);
+
+    private LayoutSlot? CreateCropSlotSnapshot(LayoutSlot? selected, string assetId)
+    {
+        var placedSlot = ResolvePlacedCropSlot(selected, assetId);
+        if (placedSlot != null) return placedSlot.Clone();
+        if ((selected ?? ActiveSheet?.Slots.FirstOrDefault()) is not { } frame) return null;
+
+        // 未排版素材只借用格位尺寸，不能继承另一张照片的专属构图。
+        var reference = frame.Clone();
+        reference.PhotoAssetId = null;
+        reference.FitModeOverride = null;
+        reference.TemplateFitMode = null;
+        reference.SlotZoom = 1.0;
+        reference.SlotPanX = reference.SlotPanY = 0;
+        return reference;
+    }
+
+    private (double trimW, double trimH, double bleed, double slotZoom, double slotPanX, double slotPanY)
+        ResolveCurrentCropGeometry()
+    {
+        var slot = SelectedCropSlot;
+        var (w, h, bleed) = ResolveCropFrame(slot ?? SelectedSlot ?? ActiveSheet?.Slots.FirstOrDefault());
+        return (w, h, bleed, slot?.SlotZoom ?? 1.0, slot?.SlotPanX ?? 0.0, slot?.SlotPanY ?? 0.0);
+    }
+
+    private static (double Width, double Height, double Bleed) ResolveCropFrame(LayoutSlot? slot) =>
+        slot == null ? (100.0, 140.0, 0.0) : PortraitAutoFrameHelper.ResolveUprightSlotPhotoFrameMm(slot);
+
     private (int proxyW, int proxyH, IReadOnlyList<DetectedFace> faces) GetOrDetectFacesCached(PhotoAsset asset, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
@@ -1183,19 +1478,154 @@ public partial class MainViewModel
     public void AdjustPanZoom(double deltaPanX, double deltaPanY, double zoomFactor)
     {
         if (CurrentEdit is not { } edit) return;
-        double zoom = zoomFactor == 1.0 ? edit.Zoom : Math.Clamp(edit.Zoom * zoomFactor, 1.0, 4.0);
-        double panX = Math.Clamp(edit.PanX + deltaPanX, -1.2, 1.2);
-        double panY = Math.Clamp(edit.PanY + deltaPanY, -1.2, 1.2);
+        double zoom = zoomFactor == 1.0 ? edit.Zoom : CropGeometryHelper.ClampEditZoom(edit.Zoom * zoomFactor);
+        double panX = CropGeometryHelper.ClampEditPan(edit.PanX + deltaPanX);
+        double panY = CropGeometryHelper.ClampEditPan(edit.PanY + deltaPanY);
+        if ((zoom, panX, panY) == (edit.Zoom, edit.PanX, edit.PanY)) return;
+        (edit.Zoom, edit.PanX, edit.PanY) = (zoom, panX, panY);
+        OnCanvasGeometryMutated();
+    }
+
+    public void AdjustZoomAtPoint(double zoomFactor, double cursorNormX, double cursorNormY)
+    {
+        if (SelectedAsset == null || CurrentEdit is not { } edit) return;
+        var geom = ResolveCurrentCropGeometry();
+        var (zoom, panX, panY) = CropGeometryHelper.ComputeZoomAroundPoint(
+            edit.Zoom, edit.PanX, edit.PanY, zoomFactor,
+            cursorNormX, cursorNormY,
+            geom.slotZoom, geom.slotPanX, geom.slotPanY);
         if ((zoom, panX, panY) == (edit.Zoom, edit.PanX, edit.PanY)) return;
         (edit.Zoom, edit.PanX, edit.PanY) = (zoom, panX, panY);
         OnEditMutated();
         OnPropertyChanged(nameof(EditZoom));
         OnPropertyChanged(nameof(EditPanX));
         OnPropertyChanged(nameof(EditPanY));
+        NotifyCropPresetIndicatorsChanged();
+    }
+
+    public (double? SnapLineXNorm, double? SnapLineYNorm) ApplyPanWithOptionalSnap(
+        double candidateEditPanX,
+        double candidateEditPanY,
+        bool enableSnap,
+        double snapThresholdNormX,
+        double snapThresholdNormY)
+    {
+        if (SelectedAsset == null || CurrentEdit is not { } edit)
+            return (null, null);
+
+        double nextPanX;
+        double nextPanY;
+        double? snapX = null;
+        double? snapY = null;
+
+        if (enableSnap)
+        {
+            var geom = ResolveCurrentCropGeometry();
+            double destW = geom.trimW + geom.bleed * 2.0;
+            double destH = geom.trimH + geom.bleed * 2.0;
+            (nextPanX, nextPanY, snapX, snapY) = CropGeometryHelper.ApplyMagneticSnap(
+                candidateEditPanX,
+                candidateEditPanY,
+                SelectedAsset.Asset.PixelWidth,
+                SelectedAsset.Asset.PixelHeight,
+                edit,
+                EffectiveFitMode,
+                destW,
+                destH,
+                snapThresholdNormX,
+                snapThresholdNormY,
+                geom.slotZoom,
+                geom.slotPanX,
+                geom.slotPanY,
+                geom.bleed);
+        }
+        else
+        {
+            nextPanX = CropGeometryHelper.ClampEditPan(candidateEditPanX);
+            nextPanY = CropGeometryHelper.ClampEditPan(candidateEditPanY);
+        }
+
+        if (Math.Abs(edit.PanX - nextPanX) > 1e-6 || Math.Abs(edit.PanY - nextPanY) > 1e-6)
+        {
+            edit.PanX = nextPanX;
+            edit.PanY = nextPanY;
+            OnCanvasGeometryMutated();
+        }
+        return (snapX, snapY);
+    }
+
+    public void SetEditZoomDirect(double nextZoom)
+    {
+        if (CurrentEdit is not { } edit) return;
+        double clamped = CropGeometryHelper.ClampEditZoom(nextZoom);
+        if (Math.Abs(edit.Zoom - clamped) < 1e-5) return;
+        edit.Zoom = clamped;
+        OnCanvasGeometryMutated();
+    }
+
+    private void OnCanvasGeometryMutated(bool forceHighQuality = false)
+    {
+        if (_isCanvasDragging)
+        {
+            MarkContinuousEditMutated();
+            QueueCanvasDragRender();
+            return;
+        }
+
+        OnEditMutated(forceHighQuality);
+        OnPropertyChanged(nameof(EditZoom));
+        OnPropertyChanged(nameof(EditPanX));
+        OnPropertyChanged(nameof(EditPanY));
+        NotifyCropPresetIndicatorsChanged();
+    }
+
+    public SKPoint[] ComputeSingleCropPhotoCornersInCanvas(double canvasWidth, double canvasHeight)
+    {
+        if (SelectedAsset == null || CurrentEdit == null || canvasWidth <= 1 || canvasHeight <= 1)
+            return [];
+
+        var layout = ActiveSingleCropLayout;
+        float frameL = (float)(layout.FrameLeftNorm * canvasWidth);
+        float frameT = (float)(layout.FrameTopNorm * canvasHeight);
+        float frameW = (float)(layout.FrameWidthNorm * canvasWidth);
+        float frameH = (float)(layout.FrameHeightNorm * canvasHeight);
+        if (frameW <= 1 || frameH <= 1) return [];
+
+        float pxPerMm = (float)(frameW / Math.Max(0.1, layout.TrimWidthMm));
+        float bleedPx = (float)(layout.BleedMm * pxPerMm);
+        var imageDestRect = new SKRect(frameL - bleedPx, frameT - bleedPx, frameL + frameW + bleedPx, frameT + frameH + bleedPx);
+        var geom = ResolveCurrentCropGeometry();
+
+        return CropGeometryHelper.ComputePhotoCornersInDestRect(
+            SelectedAsset.Asset.PixelWidth,
+            SelectedAsset.Asset.PixelHeight,
+            CurrentEdit,
+            EffectiveFitMode,
+            imageDestRect,
+            geom.slotZoom,
+            geom.slotPanX,
+            geom.slotPanY);
+    }
+
+    partial void OnSingleCropGridModeChanged(CropGridMode value)
+    {
+        SaveConfig();
+        if (ViewMode == CanvasViewMode.SingleRetouchCrop) ScheduleRender(preserveContext: true);
+    }
+
+    partial void OnShowCropOverflowPreviewChanged(bool value)
+    {
+        SaveConfig();
+        if (ViewMode == CanvasViewMode.SingleRetouchCrop) ScheduleRender(preserveContext: true);
     }
 
     partial void OnIsHoldingCompareChanged(bool value) { UpdateToolBanner(); ScheduleRender(); }
-    partial void OnSplitCompareRatioChanged(double value) { if (ViewMode == CanvasViewMode.SplitCompare) ScheduleRender(); }
+    partial void OnSplitCompareRatioChanged(double value)
+    {
+        if (ViewMode != CanvasViewMode.SplitCompare) return;
+        if (_isCanvasDragging) QueueCanvasDragRender();
+        else ScheduleRender();
+    }
     partial void OnShowSafeMarginOverlayChanged(bool value) => ScheduleRender();
     partial void OnShowBleedOverlayChanged(bool value) => ScheduleRender();
     partial void OnShowIdGuidelinesChanged(bool value) => ScheduleRender();
@@ -1209,6 +1639,7 @@ public partial class MainViewModel
     {
         _cachedIccPath = null;
         _cachedIccBytes = null;
+        if (_suppressLayoutRebuild) return;
         SaveConfig();
         ScheduleRender();
     }
@@ -1263,6 +1694,48 @@ public partial class MainViewModel
     }
 
     private int _previewTargetLongEdgePx = 1920;
+    private bool _isCanvasDragging;
+    private bool _canvasDragRenderRequested;
+    private bool _canvasDragFramePending;
+    private bool _canvasDragFrameInFlight;
+    private bool _forceHighQualityQueued;
+
+    internal void BeginCanvasDrag(bool editPhoto = true)
+    {
+        _isCanvasDragging = true;
+        if (editPhoto) BeginContinuousEdit();
+    }
+
+    internal void EndCanvasDrag()
+    {
+        if (!_isCanvasDragging) return;
+        _isCanvasDragging = false;
+        _canvasDragFramePending = false;
+        bool editMutated = _continuousEditMutated;
+        bool renderRequested = _canvasDragRenderRequested;
+        _canvasDragRenderRequested = false;
+        EndContinuousEdit();
+
+        if (editMutated)
+            OnCanvasGeometryMutated(forceHighQuality: true);
+        else if (renderRequested)
+            ScheduleRender(preserveContext: true, forceHighQuality: true);
+    }
+
+    private void QueueCanvasDragRender()
+    {
+        _canvasDragRenderRequested = true;
+        _canvasDragFramePending = true;
+        TryStartCanvasDragFrame();
+    }
+
+    private void TryStartCanvasDragFrame()
+    {
+        // Preserve the frame in flight and sample the latest coordinates as soon as it completes.
+        if (!_canvasDragFramePending || _canvasDragFrameInFlight || ActiveSheet == null) return;
+        _canvasDragFramePending = false;
+        StartBackgroundRender(forceHighQuality: false, canvasDragFrame: true);
+    }
 
     public static double CalculatePreviewDpi(double paperWidthMm, double paperHeightMm, int targetLongEdgePx)
         => SheetRenderer.CalculatePreviewDpi(paperWidthMm, paperHeightMm, targetLongEdgePx);
@@ -1284,24 +1757,27 @@ public partial class MainViewModel
         }
     }
 
-    public void ScheduleRender(bool preserveContext = false)
+    public void ScheduleRender(bool preserveContext = false, bool forceHighQuality = false)
     {
         if (!preserveContext) ChangeRenderContext();
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher != null && dispatcher.CheckAccess())
         {
             PagePreviewsInvalidated?.Invoke();
+            _forceHighQualityQueued |= forceHighQuality;
             if (_renderQueuedOnDispatcher) return;
             _renderQueuedOnDispatcher = true;
             dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.DataBind, () =>
             {
                 _renderQueuedOnDispatcher = false;
-                StartBackgroundRender(forceHighQuality: false);
+                bool useHighQuality = _forceHighQualityQueued;
+                _forceHighQualityQueued = false;
+                StartBackgroundRender(useHighQuality);
             });
             return;
         }
 
-        StartBackgroundRender(forceHighQuality: false);
+        StartBackgroundRender(forceHighQuality);
     }
 
     internal event Action? PagePreviewsInvalidated;
@@ -1354,7 +1830,7 @@ public partial class MainViewModel
         };
     }
 
-    private void StartBackgroundRender(bool forceHighQuality)
+    private void StartBackgroundRender(bool forceHighQuality, bool canvasDragFrame = false)
     {
         bool useAiModels = !IsAiModelLoading;
         if (!PreviewCache.TryGetCurrentContext(out long contextVersion, out CancellationToken contextToken))
@@ -1362,7 +1838,8 @@ public partial class MainViewModel
         long renderSeq = Interlocked.Increment(ref _renderSequence);
         long nowTick = Environment.TickCount64;
         long prevTick = Interlocked.Exchange(ref _lastRenderScheduleTickMs, nowTick);
-        bool isInteractiveDrag = !forceHighQuality && (_pendingUndoSnapshot != null || (prevTick > 0 && nowTick - prevTick < 150));
+        bool isInteractiveDrag = !forceHighQuality &&
+            (canvasDragFrame || _pendingUndoSnapshot != null || (prevTick > 0 && nowTick - prevTick < 150));
 
         var sheetSnapshot = ActiveSheet?.Clone();
         if (sheetSnapshot == null) return;
@@ -1379,8 +1856,10 @@ public partial class MainViewModel
         int effectiveTargetLongEdgePx = isInteractiveDrag ? Math.Min(previewTargetLongEdgePx, 960) : previewTargetLongEdgePx;
 
         var selectedSlotId = SelectedSlot?.Id;
-        var selectedSlotSnap = SelectedSlot?.Clone();
         var selectedAssetSnap = SelectedAsset?.Asset.CloneMetadataOnly();
+        var selectedSlotSnap = selectedAssetSnap == null
+            ? SelectedSlot?.Clone()
+            : CreateCropSlotSnapshot(SelectedSlot, selectedAssetSnap.Id);
 
         // 仅克隆当前页面实际引用的素材，避免图库有数十张照片时每次拖拽全量深拷贝
         var assetsMap = new Dictionary<string, PhotoAsset>();
@@ -1409,6 +1888,9 @@ public partial class MainViewModel
         var showGuide = ShowIdGuidelines;
         var showFaceOverlay = ShowFaceLandmarksOverlay;
         var showClip = ShowClippingOverlay;
+        var cropGridMode = SingleCropGridMode;
+        var showCropOverflow = ShowCropOverflowPreview;
+        var sheetBgHex = sheetSnapshot.CanvasBackgroundHex;
         var calibration = CurrentCalibration;
         var safeMargin = !calibration.DefaultBorderless &&
             string.Equals(calibration.PrinterName, SelectedPrinterName, StringComparison.OrdinalIgnoreCase) &&
@@ -1423,6 +1905,8 @@ public partial class MainViewModel
         string? softProofKey = softProofBytes != null ? SelectedIccPath : null;
         var softProofOpts = CurrentSoftProofOptions();
 
+        if (canvasDragFrame) _canvasDragFrameInFlight = true;
+        BeginPreviewProgress(canvasDragFrame);
         _ = Task.Run(async () =>
         {
             bool acquiredGate = false;
@@ -1438,16 +1922,18 @@ public partial class MainViewModel
 
                 if (renderToken.IsCancellationRequested) return;
                 SKBitmap rendered;
+                SingleCropFrameLayout? renderedCropLayout = null;
                 HistogramData? activeHist = null;
                 var renderHistograms = new Dictionary<string, HistogramData>();
                 IReadOnlyList<DetectedFace> detectedFaces = [];
                 int faceProxyW = 0, faceProxyH = 0;
                 FaceComplianceMetrics? faceMetrics = null;
 
-                if (useAiModels && selectedAssetSnap != null && FaceService.HasModelLoaded)
+                if (useAiModels && selectedAssetSnap != null && FaceService.HasModelLoaded &&
+                    (!canvasDragFrame || (viewMode == CanvasViewMode.SingleRetouchCrop && showFaceOverlay)))
                 {
                     (faceProxyW, faceProxyH, detectedFaces) = GetOrDetectFacesCached(selectedAssetSnap, contextToken);
-                    if (detectedFaces.Count > 0)
+                    if (detectedFaces.Count > 0 && !canvasDragFrame)
                     {
                         faceMetrics = PortraitAutoFrameHelper.MeasureCompliance(
                             faceProxyW,
@@ -1473,12 +1959,16 @@ public partial class MainViewModel
                     rendered = RenderSingleEditView(
                         selectedAssetSnap,
                         selectedSlotSnap,
+                        sheetBgHex,
                         viewMode,
                         holdingCompare,
                         splitRatio,
                         showClip,
+                        showBleed,
                         showGuide,
                         showFaceOverlay,
+                        cropGridMode,
+                        showCropOverflow,
                         detectedFaces,
                         faceProxyW,
                         faceProxyH,
@@ -1490,7 +1980,9 @@ public partial class MainViewModel
                         useAiModels,
                         renderHistograms,
                         out activeHist,
+                        out var cropLayout,
                         contextToken);
+                    renderedCropLayout = cropLayout;
                 }
                 else
                 {
@@ -1499,7 +1991,8 @@ public partial class MainViewModel
                         Dpi = SheetRenderer.CalculatePreviewDpi(
                             sheetSnapshot.PaperWidthMm,
                             sheetSnapshot.PaperHeightMm,
-                            effectiveTargetLongEdgePx),
+                            effectiveTargetLongEdgePx,
+                            minClampPx: canvasDragFrame ? effectiveTargetLongEdgePx : 1600),
                         IsScreenPreview = true,
                         IsInteractiveDrag = isInteractiveDrag,
                         SelectedSlotId = selectedSlotId,
@@ -1525,7 +2018,7 @@ public partial class MainViewModel
                         activeHist = h;
                 }
 
-                if (contextVersion != PreviewCache.CurrentContextVersion)
+                if (renderToken.IsCancellationRequested || contextVersion != PreviewCache.CurrentContextVersion)
                 {
                     rendered.Dispose();
                     return;
@@ -1533,14 +2026,23 @@ public partial class MainViewModel
 
                 UiDispatcher.BeginInvoke(() =>
                 {
-                    if (contextVersion != PreviewCache.CurrentContextVersion)
+                    if (renderToken.IsCancellationRequested || contextVersion != PreviewCache.CurrentContextVersion)
                     {
                         rendered.Dispose();
                         return;
                     }
+                    if (renderedCropLayout.HasValue)
+                        ActiveSingleCropLayout = renderedCropLayout.Value;
                     using (rendered)
                     {
                         CanvasPreviewBitmap = SkiaWpfInterop.UpdateWriteableBitmap(rendered, CanvasPreviewBitmap);
+                    }
+                    FinishPreviewProgress(renderSeq);
+                    if (canvasDragFrame)
+                    {
+                        if (viewMode == CanvasViewMode.SingleRetouchCrop)
+                            OnPropertyChanged(nameof(EditZoomPercentText));
+                        return;
                     }
                     if (renderToken.IsCancellationRequested) return;
 
@@ -1601,6 +2103,11 @@ public partial class MainViewModel
             catch (Exception ex)
             {
                 Logger.Error("画布异步渲染异常", ex);
+                UiDispatcher.BeginInvoke(() =>
+                {
+                    if (!renderToken.IsCancellationRequested && contextVersion == PreviewCache.CurrentContextVersion)
+                        FinishPreviewProgress(renderSeq, failed: true);
+                });
             }
             finally
             {
@@ -1608,6 +2115,12 @@ public partial class MainViewModel
                 {
                     try { _renderGate.Release(); } catch (ObjectDisposedException) { }
                 }
+                if (canvasDragFrame)
+                    UiDispatcher.BeginInvoke(() =>
+                    {
+                        _canvasDragFrameInFlight = false;
+                        TryStartCanvasDragFrame();
+                    });
             }
         });
     }
@@ -1673,12 +2186,16 @@ public partial class MainViewModel
     private SKBitmap RenderSingleEditView(
         PhotoAsset asset,
         LayoutSlot? slot,
+        string sheetCanvasBackgroundHex,
         CanvasViewMode mode,
         bool holdingCompare,
         double splitRatio,
         bool showClipping,
+        bool showBleed,
         bool showGuide,
         bool showFaceOverlay,
+        CropGridMode cropGridMode,
+        bool showCropOverflow,
         IReadOnlyList<DetectedFace> detectedFaces,
         int faceProxyW,
         int faceProxyH,
@@ -1690,37 +2207,65 @@ public partial class MainViewModel
         bool useAiModels,
         Dictionary<string, HistogramData> histograms,
         out HistogramData hist,
+        out SingleCropFrameLayout stageLayout,
         CancellationToken token)
     {
-        double targetW = slot?.WidthMm ?? 100;
-        double targetH = slot?.HeightMm ?? 140;
-        if (slot is { IsQuarterTurnRotated: true })
-            (targetW, targetH) = (targetH, targetW);
-        if (slot?.PolaroidStyle != null)
-        {
-            targetW = Math.Max(10, targetW - slot.PolaroidStyle.MarginLeftMm - slot.PolaroidStyle.MarginRightMm);
-            targetH = Math.Max(10, targetH - slot.PolaroidStyle.MarginTopMm - slot.PolaroidStyle.MarginBottomMm);
-        }
+        var (targetW, targetH, bleedMm) = ResolveCropFrame(slot);
+
+        string paperBgHex = slot?.PolaroidStyle != null
+            ? slot.PolaroidStyle.FrameColorHex
+            : (string.IsNullOrWhiteSpace(sheetCanvasBackgroundHex) ? "#FFFFFF" : sheetCanvasBackgroundHex);
+        double cornerRadiusMm = slot?.PolaroidStyle != null ? 0.0 : (slot?.CornerRadiusMm ?? 0.0);
 
         int targetLong = isInteractiveDrag ? previewTargetLongEdgePx : Math.Clamp(previewTargetLongEdgePx, 1500, 2600);
-        double aspect = targetW / Math.Max(0.1, targetH);
-        int outW, outH;
-        if (aspect >= 1.0)
+
+        if (mode == CanvasViewMode.SingleRetouchCrop)
         {
-            outW = targetLong;
-            outH = Math.Clamp((int)Math.Round(outW / aspect), 480, targetLong);
+            var cropOpts = new SheetRenderOptions
+            {
+                IsScreenPreview = true,
+                IsInteractiveDrag = isInteractiveDrag,
+                ShowSafeMarginOverlay = false,
+                ShowBleedOverlay = showBleed,
+                ShowIdGuidelinesOnSelected = showGuide,
+                ShowFaceLandmarksOnSelected = showFaceOverlay && detectedFaces.Count > 0,
+                SingleViewDetectedFaces = detectedFaces,
+                SingleViewSourceWidth = faceProxyW,
+                SingleViewSourceHeight = faceProxyH,
+                ShowClippingOverlay = showClipping,
+                SoftProofIccBytes = softProofBytes,
+                SoftProofOptions = softProofOpts
+            };
+
+            var cropBmp = SheetRenderer.RenderSingleCropStageBitmap(
+                asset,
+                slot,
+                targetW,
+                targetH,
+                bleedMm,
+                cornerRadiusMm,
+                paperBgHex,
+                (a, eff) => ResolvePreviewBitmap(a, holdingCompare ? new PhotoEditState() : eff, showClipping, histograms, token, useAiModels, originalColors: holdingCompare),
+                cropOpts,
+                cropGridMode,
+                showCropOverflow,
+                targetLong,
+                out stageLayout);
+
+            hist = histograms[asset.Id];
+            return cropBmp;
         }
-        else
-        {
-            outH = targetLong;
-            outW = Math.Clamp((int)Math.Round(outH * aspect), 480, targetLong);
-        }
+
+        stageLayout = new SingleCropFrameLayout(0, 0, 1, 1, targetW, targetH, bleedMm);
+        double dpi = targetLong / (Math.Max(targetW, targetH) / UnitConverter.MmPerInch);
+        int outW = Math.Max(64, UnitConverter.MmToPixelsRounded(targetW, dpi));
+        int outH = Math.Max(64, UnitConverter.MmToPixelsRounded(targetH, dpi));
 
         var singleSheet = new PrintSheet
         {
             PaperWidthMm = targetW,
             PaperHeightMm = targetH,
-            CanvasBackgroundHex = "#181A20",
+            CanvasBackgroundHex = paperBgHex,
             CropMarkStyle = CropMarkStyle.None,
             Slots =
             [
@@ -1736,12 +2281,12 @@ public partial class MainViewModel
                     SlotZoom = slot?.SlotZoom ?? 1.0,
                     SlotPanX = slot?.SlotPanX ?? 0,
                     SlotPanY = slot?.SlotPanY ?? 0,
-                    BleedMm = slot?.BleedMm ?? 0
+                    BleedMm = bleedMm,
+                    CornerRadiusMm = cornerRadiusMm
                 }
             ]
         };
 
-        double dpi = outW / (targetW / UnitConverter.MmPerInch);
         var opts = new SheetRenderOptions
         {
             Dpi = dpi,
@@ -1751,7 +2296,7 @@ public partial class MainViewModel
             ShowSafeMarginOverlay = false,
             ShowBleedOverlay = false,
             ShowIdGuidelinesOnSelected = showGuide,
-            ShowFaceLandmarksOnSelected = mode == CanvasViewMode.SingleRetouchCrop && showFaceOverlay && detectedFaces.Count > 0,
+            ShowFaceLandmarksOnSelected = false,
             SingleViewDetectedFaces = detectedFaces,
             SingleViewSourceWidth = faceProxyW,
             SingleViewSourceHeight = faceProxyH,
@@ -1767,15 +2312,12 @@ public partial class MainViewModel
             opts);
 
         hist = histograms[asset.Id];
-
-        if (mode != CanvasViewMode.SplitCompare)
-            return afterBmp;
         using var compareAfter = afterBmp;
 
         // 分屏对比：左侧绘制原图（仅保留几何对齐，调色归零），并复用原图画布缓存避免滑块拖动期间双倍整页重绘
         var e = asset.EditState;
         string beforeKey = FormattableString.Invariant(
-            $"{asset.Id}|{outW}x{outH}|{isInteractiveDrag}|{softProofKey}|{(int)softProofOpts.Intent}|{softProofOpts.SimulatePaperWhite}|{softProofOpts.ShowGamutWarning}|{e.RotationDegrees:F2}|{e.QuarterTurns}|{e.FlipHorizontal}|{e.FlipVertical}|{e.Zoom:F4}|{e.PanX:F4}|{e.PanY:F4}|{(int)e.FitMode}|{slot?.SlotZoom:F4}|{slot?.SlotPanX:F4}|{slot?.SlotPanY:F4}|{showGuide}|{(int)e.FormalSuit}|{e.SuitCenterXRatio:F4}|{e.SuitNeckYRatio:F4}|{e.SuitScale:F4}");
+            $"{asset.Id}|{outW}x{outH}|{paperBgHex}|{isInteractiveDrag}|{softProofKey}|{(int)softProofOpts.Intent}|{softProofOpts.SimulatePaperWhite}|{softProofOpts.ShowGamutWarning}|{e.RotationDegrees:F2}|{e.QuarterTurns}|{e.FlipHorizontal}|{e.FlipVertical}|{e.Zoom:F4}|{e.PanX:F4}|{e.PanY:F4}|{(int)(slot?.EffectiveFitMode ?? e.FitMode)}|{slot?.SlotZoom:F4}|{slot?.SlotPanX:F4}|{slot?.SlotPanY:F4}|{showGuide}|{(int)e.FormalSuit}|{e.SuitCenterXRatio:F4}|{e.SuitNeckYRatio:F4}|{e.SuitScale:F4}");
 
         SKBitmap? beforeBmp;
         if (!PreviewCache.TryGetSplitBefore(beforeKey, out beforeBmp) || beforeBmp == null)
@@ -1994,7 +2536,7 @@ public partial class MainViewModel
 
             double slotLongPx = Math.Max(wMm, hMm) / UnitConverter.MmPerInch * dpi;
             double slotShortPx = Math.Max(1.0, Math.Min(wMm, hMm) / UnitConverter.MmPerInch * dpi);
-            double zoom = Math.Clamp(asset.EditState.Zoom * slot.SlotZoom, 1.0, 8.0);
+            double zoom = Math.Max(1.0, CropGeometryHelper.ClampEffectiveZoom(asset.EditState.Zoom * slot.SlotZoom));
             double slotRatio = slotLongPx / slotShortPx;
             double cropFactor = Math.Max(1.0, Math.Max(srcRatio / slotRatio, slotRatio / srcRatio));
 

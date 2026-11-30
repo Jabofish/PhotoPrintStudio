@@ -1001,11 +1001,17 @@ public partial class MainViewModel
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSelectAiModel))]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    [NotifyPropertyChangedFor(nameof(IsTaskProgressIndeterminate))]
     [NotifyCanExecuteChangedFor(nameof(RefreshAiModelsCommand))]
     private bool _isExportBusy;
-    [ObservableProperty] private string _exportProgressText = "";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private string _exportProgressText = "";
     [ObservableProperty] private double _exportProgressPercent;
-    [ObservableProperty] private bool _isExportIndeterminate;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTaskProgressIndeterminate))]
+    private bool _isExportIndeterminate;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasLastExportDirectory))]
     private string? _lastExportDirectory;
@@ -1075,7 +1081,6 @@ public partial class MainViewModel
         _exportCts = cts;
         CancelExportCommand.NotifyCanExecuteChanged();
         ExportProgressText = $"正在生成 {targetW}×{targetH} px 电子证件照...";
-        StatusText = ExportProgressText;
 
         try
         {
@@ -1109,6 +1114,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("导出单张电子证件照失败", ex);
+            StatusText = "电子证件照导出失败";
             Dialogs.ShowError($"导出电子证件照失败：{ex.Message}", "错误");
         }
         finally
@@ -1154,7 +1160,6 @@ public partial class MainViewModel
         IsExportBusy = true;
         IsExportIndeterminate = true;
         ExportProgressText = $"正在后台渲染 {dpi} DPI 高分辨率输出文件...";
-        StatusText = ExportProgressText;
 
         try
         {
@@ -1177,6 +1182,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("导出图片失败", ex);
+            StatusText = "图片导出失败";
             Dialogs.ShowError($"导出失败：{ex.Message}", "错误");
         }
         finally
@@ -1215,7 +1221,6 @@ public partial class MainViewModel
             completedPages = p.current;
             ExportProgressPercent = p.total > 0 ? p.current * 100.0 / p.total : 0;
             ExportProgressText = $"已写出 {p.current}/{p.total} 页";
-            StatusText = ExportProgressText;
         });
 
         try
@@ -1248,6 +1253,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("批量导出图片失败", ex);
+            StatusText = "批量图片导出失败";
             Dialogs.ShowError($"批量导出失败：{ex.Message}", "错误");
         }
         finally
@@ -1281,7 +1287,6 @@ public partial class MainViewModel
         _exportCts = cts;
         CancelExportCommand.NotifyCanExecuteChanged();
         ExportProgressText = $"正在生成 {sheetsSnapshot.Count} 页高精度 PDF...";
-        StatusText = ExportProgressText;
 
         try
         {
@@ -1300,6 +1305,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("导出 PDF 失败", ex);
+            StatusText = "PDF 导出失败";
             Dialogs.ShowError($"导出 PDF 失败：{ex.Message}", "错误");
         }
         finally
@@ -1416,20 +1422,35 @@ public partial class MainViewModel
             string papers = string.Join("、", snapshot.Select(s => $"{s.PaperWidthMm:0.##} × {s.PaperHeightMm:0.##} mm").Distinct());
             string summary = $"打印机：{printer}\n版面纸张：{papers}\n范围：{(allSheets ? "全部页面" : snapshot[0].SheetName)}，共 {snapshot.Count} 页，每页 {copies} 份\n精度：{dpi} DPI";
             if (duplexBack) summary += "\n使用背面校准偏移。";
-            if (snapshot.Any(sheet => WindowsPrintService.ShouldPreferBorderlessPaper(sheet, calibration)))
-                summary += "\n如果驱动启用无边距扩张，成品可能偏大。需要精确尺寸时请用相同纸型和驱动设置校准。";
-            if (warnings.Count > 0)
-            {
-                summary += "\n\n预检提醒：\n" + string.Join("\n", warnings.Take(6));
-                if (warnings.Count > 6) summary += $"\n另有 {warnings.Count - 6} 条，请按页检查。";
-            }
-            if (!Dialogs.Confirm(summary, "确认打印", isWarning: warnings.Count > 0)) return;
 
-            ExportProgressText = $"正在发送 {snapshot.Count} 页到打印机 {printer}...";
-            StatusText = ExportProgressText;
-            SaveCurrentCalibration();
             var resolver = CreateSheetScopedExportResolver(snapshot, dpi, cts.Token);
-            await Task.Run(() => PrintService.PrintSheets(snapshot, printAssets, resolver, printer, calibration, copies, dpi, duplexBack, outputSharpen, cts.Token), cts.Token);
+            bool submitted = await Task.Run(() => PrintService.PrintSheetsWithConfirmation(snapshot, printAssets, resolver,
+                printer, calibration, copies, dpi, duplexBack, outputSharpen, cts.Token, uncalibratedPageCount =>
+                {
+                    bool confirmed = false;
+                    UiDispatcher.Invoke(() =>
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        if (uncalibratedPageCount > 0)
+                            summary += $"\n\n有 {uncalibratedPageCount} 页使用尚未校准的无边距设置，驱动可能放大成品。\n选「是」按当前设置打印。需要精确尺寸时，可选「否」并先打印测试卡。";
+                        if (warnings.Count > 0)
+                        {
+                            summary += "\n\n预检提醒：\n" + string.Join("\n", warnings.Take(6));
+                            if (warnings.Count > 6) summary += $"\n另有 {warnings.Count - 6} 条，请按页检查。";
+                        }
+                        ExportProgressText = "等待确认打印…";
+                        confirmed = Dialogs.Confirm(summary, "确认打印", isWarning: warnings.Count > 0 || uncalibratedPageCount > 0);
+                        if (!confirmed) return;
+                        ExportProgressText = $"正在发送 {snapshot.Count} 页到打印机 {printer}...";
+                        SaveCurrentCalibration();
+                    });
+                    return confirmed;
+                }), cts.Token);
+            if (!submitted)
+            {
+                StatusText = "已取消打印任务。";
+                return;
+            }
             RememberPrintedPrinter(printer);
             StatusText = $"已提交打印任务至 {printer}";
         }
@@ -1441,6 +1462,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("打印执行失败", ex);
+            StatusText = "打印失败";
             Dialogs.ShowError($"打印失败：{ex.Message}", "打印错误");
         }
         finally
@@ -1487,6 +1509,7 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("打印校准测试卡失败", ex);
+            StatusText = "打印测试卡失败";
             Dialogs.ShowError($"打印测试卡失败：{ex.Message}", "错误");
             return false;
         }
@@ -1514,8 +1537,13 @@ public partial class MainViewModel
     }
 
     [RelayCommand]
-    private void NewProject()
+    private async Task NewProjectAsync()
     {
+        if (_isSavingProject)
+        {
+            ShowToast("正在保存工程，请稍候。");
+            return;
+        }
         if (IsPrinting || IsExportBusy || _isPackingProject)
         {
             ShowToast("当前有正在进行的打印或导出任务，请稍候。");
@@ -1524,7 +1552,7 @@ public partial class MainViewModel
 
         if (_projectPath != null)
         {
-            if (!ConfirmReplaceWorkspace("新建空白工程")) return;
+            if (!await ConfirmReplaceWorkspaceAsync("新建空白工程")) return;
         }
         else if (Assets.Count > 0 || Sheets.Count > 1 || HasPlacedPhotosOnActiveSheet)
         {
@@ -1576,14 +1604,19 @@ public partial class MainViewModel
     }
 
     [RelayCommand]
-    private void SaveProject() => TrySaveCurrentWorkspace(showFeedback: true);
+    private Task SaveProjectAsync() => TrySaveCurrentWorkspaceAsync(showFeedback: true, inBackground: true);
 
     [RelayCommand]
-    private void SaveProjectAs() => TrySaveProject(choosePath: true);
+    private Task SaveProjectAsAsync() => TrySaveProjectAsync(choosePath: true, inBackground: true);
 
     [RelayCommand]
     private async Task PackProjectAsync()
     {
+        if (_isSavingProject)
+        {
+            ShowToast("正在保存工程，请稍候。");
+            return;
+        }
         if (ChooseProjectPath(pack: true) is not { } path) return;
         var project = new PrintProject
         {
@@ -1595,7 +1628,7 @@ public partial class MainViewModel
         string? snapshotContent = string.Equals(path, _projectPath, StringComparison.OrdinalIgnoreCase)
             ? WorkspaceContent() : null;
         _isPackingProject = true;
-        StatusText = "正在复制工程原图…";
+        using var activity = BeginActivity("正在复制工程原图…");
         try
         {
             await Task.Run(() => DataStore.SaveProject(path, project, copyAssetsBesideProject: true));
@@ -1621,61 +1654,93 @@ public partial class MainViewModel
     }
 
     private bool _isPackingProject;
+    private bool _isSavingProject;
 
-    private PrintProject CaptureProject() => new()
+    private PrintProject CaptureProject(bool detached = false) => new()
     {
-        Assets = Assets.Select(a => a.Asset).ToList(),
-        Sheets = Sheets.ToList(),
+        Assets = Assets.Select(a => detached ? a.Asset.CloneMetadataOnly() : a.Asset).ToList(),
+        Sheets = detached ? Sheets.Select(sheet => sheet.Clone(preserveId: true)).ToList() : Sheets.ToList(),
         ActiveSheetIndex = ActiveSheetIndex
     };
 
     private string WorkspaceContent() => JsonSerializer.Serialize(
         new { Assets = Assets.Select(a => a.Asset), Sheets }, PortablePaths.JsonOptions);
 
+    private static string WorkspaceContent(PrintProject project) =>
+        JsonSerializer.Serialize(new { project.Assets, project.Sheets }, PortablePaths.JsonOptions);
+
     private bool HasUnsavedWork() => WorkspaceContent() != _savedWorkspace;
 
-    public bool ConfirmReplaceWorkspace(string action)
+    private async Task<bool> ConfirmReplaceWorkspaceAsync(string action)
     {
+        if (_isSavingProject)
+        {
+            ShowToast("正在保存工程，请稍候。");
+            return false;
+        }
         if (!HasUnsavedWork()) return true;
-        if (_projectPath == null) return TrySaveCurrentWorkspace();
-        var result = Dialogs.ConfirmYesNoCancel($"当前工程有未保存的修改。是否先保存再{action}？", "未保存的修改");
-        return result == DialogChoice.No || (result == DialogChoice.Yes && TrySaveProject());
+        if (_projectPath != null)
+        {
+            var result = Dialogs.ConfirmYesNoCancel($"当前工程有未保存的修改。是否先保存再{action}？", "未保存的修改");
+            if (result != DialogChoice.Yes) return result == DialogChoice.No;
+        }
+
+        if (!await TrySaveCurrentWorkspaceAsync(inBackground: true)) return false;
+        if (!HasUnsavedWork()) return true;
+        ShowToast("保存期间有新的修改，请再保存一次。");
+        return false;
     }
 
-    private void SaveTemporaryWorkspace()
+    private void SaveTemporaryWorkspace(PrintProject project)
     {
-        var project = CaptureProject();
         project.ProjectName = "临时工程";
         DataStore.SaveTemporaryWorkspace(project);
     }
 
-    private bool TrySaveCurrentWorkspace(bool showFeedback = false)
+    private bool TrySaveCurrentWorkspace() => TrySaveCurrentWorkspaceAsync().GetAwaiter().GetResult();
+
+    private async Task<bool> TrySaveCurrentWorkspaceAsync(bool showFeedback = false, bool inBackground = false)
     {
-        if (_projectPath != null) return TrySaveProject();
+        if (_projectPath != null) return await TrySaveProjectAsync(inBackground: inBackground);
+        if (_isSavingProject) return false;
+        using var activity = inBackground ? BeginActivity("正在保留临时工程…") : null;
+        _isSavingProject = inBackground;
         try
         {
-            SaveTemporaryWorkspace();
-            _savedWorkspace = WorkspaceContent();
-            ClearAutoRecovery();
+            var project = CaptureProject(detached: inBackground);
+            if (inBackground)
+                _savedWorkspace = await Task.Run(() =>
+                {
+                    SaveTemporaryWorkspace(project);
+                    return WorkspaceContent(project);
+                });
+            else
+            {
+                SaveTemporaryWorkspace(project);
+                _savedWorkspace = WorkspaceContent();
+            }
+            if (!HasUnsavedWork()) ClearAutoRecovery();
             if (showFeedback) ShowToast("已保留当前临时工程，下次打开可继续。");
             return true;
         }
         catch (Exception ex)
         {
             Logger.Error("保存临时工程失败", ex);
+            StatusText = "未能保留临时工程";
             Dialogs.ShowError($"无法保留临时工程：{ex.Message}", "保存失败");
             return false;
         }
+        finally { _isSavingProject = false; }
     }
 
-    public bool TryCloseWorkspace()
+    public async Task<bool> TryCloseWorkspaceAsync()
     {
         if (_isPackingProject)
         {
             ShowToast("正在复制工程原图，请稍候。");
             return false;
         }
-        if (!ConfirmReplaceWorkspace("关闭")) return false;
+        if (!await ConfirmReplaceWorkspaceAsync("关闭")) return false;
         ClearAutoRecovery();
         return true;
     }
@@ -1688,8 +1753,9 @@ public partial class MainViewModel
             _projectPath == null ? $"排版工程_{DateTime.Now:yyyyMMdd_HHmm}.ppsproj" : Path.GetFileName(_projectPath),
             _projectPath == null ? Paths.ProjectsDirectory : Path.GetDirectoryName(_projectPath));
 
-    private bool TrySaveProject(bool choosePath = false)
+    private async Task<bool> TrySaveProjectAsync(bool choosePath = false, bool inBackground = false)
     {
+        if (_isSavingProject) return false;
         if (_isPackingProject)
         {
             ShowToast("正在复制工程原图，请稍候。");
@@ -1697,17 +1763,32 @@ public partial class MainViewModel
         }
         string? path = choosePath || _projectPath == null ? ChooseProjectPath(pack: false) : _projectPath;
         if (path == null) return false;
+        using var activity = inBackground ? BeginActivity("正在保存工程…") : null;
+        _isSavingProject = inBackground;
         try
         {
-            var project = CaptureProject();
+            var project = CaptureProject(detached: inBackground);
             project.ProjectName = Path.GetFileNameWithoutExtension(path);
-            DataStore.SaveProject(path, project);
+            if (inBackground)
+                _savedWorkspace = await Task.Run(() =>
+                {
+                    DataStore.SaveProject(path, project);
+                    return WorkspaceContent(project);
+                });
+            else
+            {
+                DataStore.SaveProject(path, project);
+                _savedWorkspace = WorkspaceContent();
+            }
             bool wasTemporary = _projectPath == null;
             _projectPath = path;
-            ClearWorkspaceDirty();
+            if (HasUnsavedWork()) MarkWorkspaceDirty();
+            else
+            {
+                ClearWorkspaceDirty();
+                ClearAutoRecovery();
+            }
             OnPropertyChanged(nameof(WindowTitle));
-            _savedWorkspace = WorkspaceContent();
-            ClearAutoRecovery();
             if (wasTemporary) DataStore.ClearTemporaryWorkspace();
             ShowToast($"工程已保存：{Path.GetFileName(path)}");
             return true;
@@ -1715,13 +1796,15 @@ public partial class MainViewModel
         catch (Exception ex)
         {
             Logger.Error("保存工程失败", ex);
+            StatusText = "工程保存失败";
             Dialogs.ShowError($"保存工程失败：{ex.Message}", "保存失败");
             return false;
         }
+        finally { _isSavingProject = false; }
     }
 
     [RelayCommand]
-    private void OpenProject()
+    private async Task OpenProjectAsync()
     {
         if (_isPackingProject)
         {
@@ -1733,14 +1816,21 @@ public partial class MainViewModel
             "冲印工程文件 (*.ppsproj)|*.ppsproj",
             Paths.ProjectsDirectory);
         if (string.IsNullOrWhiteSpace(fileName)) return;
+        using var activity = BeginActivity("正在读取工程…");
+        var token = _disposeCts.Token;
 
         try
         {
-            var proj = DataStore.LoadProject(fileName);
-            bool relinked = proj.Assets.Any(a => !File.Exists(a.FilePath));
-            if (relinked && !RelinkMissingPhotos(proj)) return;
-            if (!ConfirmReplaceWorkspace("打开其他工程")) return;
-            LoadProjectIntoWorkspace(proj);
+            var (proj, missing) = await Task.Run(() =>
+            {
+                var project = DataStore.LoadProject(fileName);
+                return (project, project.Assets.Where(a => !File.Exists(a.FilePath)).ToList());
+            }, token);
+            if (token.IsCancellationRequested) return;
+            bool relinked = missing.Count > 0;
+            if (relinked && !RelinkMissingPhotos(missing)) return;
+            if (!await ConfirmReplaceWorkspaceAsync("打开其他工程") || token.IsCancellationRequested) return;
+            LoadProjectIntoWorkspace(proj, proj.Assets);
             _projectPath = fileName;
             if (relinked) MarkWorkspaceDirty();
             else ClearWorkspaceDirty();
@@ -1749,16 +1839,17 @@ public partial class MainViewModel
             ClearAutoRecovery();
             StatusText = $"已打开工程：{proj.ProjectName}";
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Logger.Error("打开工程失败", ex);
+            StatusText = "工程打开失败";
             Dialogs.ShowError($"打开工程失败：{ex.Message}", "错误");
         }
     }
 
-    private bool RelinkMissingPhotos(PrintProject project)
+    private bool RelinkMissingPhotos(List<PhotoAsset> missing)
     {
-        var missing = project.Assets.Where(a => !File.Exists(a.FilePath)).ToList();
         if (!Dialogs.Confirm(
             $"找不到 {missing.Count} 张原图，例如「{Path.GetFileName(missing[0].FilePath)}」。是否立即选择原图所在的文件夹？",
             "查找原图",

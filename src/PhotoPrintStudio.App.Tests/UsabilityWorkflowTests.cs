@@ -875,4 +875,88 @@ public class UsabilityWorkflowTests
             if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
         }
     }
+
+    [Fact]
+    public void SingleCropPresets_ZoomOutBelowOne_Alignment_And_Reset_ShouldWorkWithUndo()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"pps_ux_singlecrop_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var vm = CreateVm(tempRoot);
+            vm.SetScenarioCommand.Execute(LayoutScenario.SinglePhoto);
+
+            // 创建 400x400 方形图放入 6 寸矩形格位
+            string sqPath = Path.Combine(tempRoot, "square.png");
+            using (var bmp = new SKBitmap(new SKImageInfo(400, 400, SKColorType.Bgra8888, SKAlphaType.Unpremul)))
+            {
+                bmp.Erase(SKColors.Teal);
+                using var img = SKImage.FromBitmap(bmp);
+                using var data = img.Encode(SKEncodedImageFormat.Png, 100);
+                File.WriteAllBytes(sqPath, data.ToArray());
+            }
+            var asset = ExifAndColorHelper.InspectAsset(sqPath);
+            var item = new AssetItemViewModel(asset, null);
+            vm.Assets.Add(item);
+            vm.AssignAssetToSlot(item, vm.ActiveSheet!.Slots[0]);
+
+            // 进入单图裁剪模式：专属预设工具栏可见
+            vm.SetViewModeCommand.Execute(CanvasViewMode.SingleRetouchCrop);
+            Assert.True(vm.IsSingleCropToolbarVisible);
+            Assert.False(vm.ShowGenericToolBanner);
+            Assert.True(vm.IsCropFillPresetActive);
+
+            // 应用「适应」预设：切换为 Contain 且 HasCropGeometryEdits 变为 true
+            vm.ApplyCropPresetFitCommand.Execute(null);
+            Assert.Equal(FitMode.Contain, vm.EffectiveFitMode);
+            Assert.True(vm.IsCropFitPresetActive);
+            Assert.True(vm.HasCropGeometryEdits);
+
+            // 应用「留白装裱」预设：Zoom 降至 0.88（小于 1.0）
+            vm.ApplyCropPresetFramedCommand.Execute(null);
+            Assert.Equal(FitMode.Contain, vm.EffectiveFitMode);
+            Assert.InRange(vm.EditZoom, 0.85, 0.90);
+            Assert.True(vm.IsCropFramedPresetActive);
+
+            // 允许继续缩小到远低于 1.0（最低 0.20）并支持大幅平移
+            vm.AdjustPanZoom(1.8, -1.6, 0.3);
+            Assert.InRange(vm.EditZoom, 0.20, 0.35);
+            Assert.Equal(1.8, vm.EditPanX, 2);
+            Assert.Equal(-1.6, vm.EditPanY, 2);
+
+            // 居中与边缘对齐命令工作正常
+            vm.CenterCropPanCommand.Execute(null);
+            Assert.Equal(0.0, vm.EditPanX, 3);
+            Assert.Equal(0.0, vm.EditPanY, 3);
+
+            vm.AlignCropPhotoCommand.Execute("Left");
+            Assert.True(vm.EditPanX < -0.1, $"Left-aligned square in landscape rect should shift panX negative, got {vm.EditPanX}");
+
+            // 重置裁剪会将 FitMode、Zoom、Pan 以及 Slot 覆盖项全部还原
+            vm.ActiveSheet.Slots[0].SlotZoom = 1.4;
+            vm.ResetCropGeometryCommand.Execute(null);
+            Assert.Equal(FitMode.Cover, vm.EffectiveFitMode);
+            Assert.Equal(1.0, vm.EditZoom, 3);
+            Assert.Equal(0.0, vm.EditPanX, 3);
+            Assert.Equal(0.0, vm.EditPanY, 3);
+            Assert.Equal(1.0, vm.ActiveSheet.Slots[0].SlotZoom, 3);
+            Assert.False(vm.HasCropGeometryEdits);
+
+            // 撤销重置可恢复此前构图
+            vm.UndoCommand.Execute(null);
+            Assert.Equal(FitMode.Contain, vm.EffectiveFitMode);
+            Assert.True(vm.HasCropGeometryEdits);
+
+            // 网格循环与框外预览开关
+            var initialGrid = vm.SingleCropGridMode;
+            vm.CycleCropGridModeCommand.Execute(null);
+            Assert.NotEqual(initialGrid, vm.SingleCropGridMode);
+            vm.ToggleCropOverflowPreviewCommand.Execute(null);
+            Assert.False(vm.ShowCropOverflowPreview);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
+    }
 }

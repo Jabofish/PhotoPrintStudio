@@ -412,6 +412,8 @@ public sealed class AppPortableConfig
     public bool ShowIdGuidelines { get; set; } = true;
     public bool ShowFaceLandmarksOverlay { get; set; }
     public bool ShowClippingOverlay { get; set; }
+    public Imaging.CropGridMode SingleCropGridMode { get; set; } = Imaging.CropGridMode.RuleOfThirds;
+    public bool ShowCropOverflowPreview { get; set; } = true;
     public int AutoRecoverySeconds { get; set; } = 30;
     public string PreferredMattingModel { get; set; } = "";
     public HotFolderWatchSettings HotFolderWatch { get; set; } = new();

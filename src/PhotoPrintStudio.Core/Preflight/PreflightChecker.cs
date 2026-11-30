@@ -94,7 +94,7 @@ public static class PreflightChecker
             double srcH = swapped ? asset.PixelWidth : asset.PixelHeight;
             if (srcW > 0 && srcH > 0)
             {
-                double zoom = Math.Clamp(asset.EditState.Zoom * slot.SlotZoom, 0.5, 8.0);
+                double zoom = CropGeometryHelper.ClampEffectiveZoom(asset.EditState.Zoom * slot.SlotZoom);
                 double trueDpiW = (srcW / zoom) / (targetWmm / UnitConverter.MmPerInch);
                 double trueDpiH = (srcH / zoom) / (targetHmm / UnitConverter.MmPerInch);
                 double minDpi = (slot.EffectiveFitMode ?? asset.EditState.FitMode) == FitMode.Cover

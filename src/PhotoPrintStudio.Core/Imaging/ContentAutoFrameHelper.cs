@@ -20,8 +20,8 @@ public static unsafe class ContentAutoFrameHelper
         {
             double scaleToFit = Math.Min(frameWidth / (width * absCos + height * absSin),
                                          frameHeight / (width * absSin + height * absCos));
-            return (Math.Clamp(scaleToFit / Math.Min(sx, sy) / slotZoom, 1, 4),
-                    Math.Clamp(-slotPanX, -1, 1), Math.Clamp(-slotPanY, -1, 1));
+            return (CropGeometryHelper.ClampEditZoom(scaleToFit / Math.Min(sx, sy) / Math.Max(0.1, slotZoom)),
+                    CropGeometryHelper.ClampEditPan(-slotPanX), CropGeometryHelper.ClampEditPan(-slotPanY));
         }
 
         // 半幅在原图坐标的投影限定裁切中心，保留用户转过的角度也不会因平移露边。

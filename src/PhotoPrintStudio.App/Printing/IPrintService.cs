@@ -29,6 +29,20 @@ public interface IPrintService
         double outputSharpeningAmount = 0.0,
         CancellationToken cancellationToken = default);
 
+    bool PrintSheetsWithConfirmation(
+        IReadOnlyList<PrintSheet> sheets,
+        IReadOnlyDictionary<string, PhotoAsset> assetsById,
+        Func<PhotoAsset, PhotoEditState, SKBitmap> resolveFullResBitmap,
+        string printerName, PrinterCalibrationProfile calibration, short copies, int printDpi,
+        bool duplexMirrorBackSide, double outputSharpeningAmount, CancellationToken cancellationToken,
+        Func<int, bool> confirm)
+    {
+        if (!confirm(0)) return false;
+        PrintSheets(sheets, assetsById, resolveFullResBitmap, printerName, calibration, copies, printDpi,
+            duplexMirrorBackSide, outputSharpeningAmount, cancellationToken);
+        return true;
+    }
+
     void PrintCalibrationCard(
         double paperWidthMm,
         double paperHeightMm,

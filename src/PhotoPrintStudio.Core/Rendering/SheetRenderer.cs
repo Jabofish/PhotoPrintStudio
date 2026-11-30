@@ -93,6 +93,308 @@ public static class SheetRenderer
         return bitmap;
     }
 
+    /// <summary>
+    /// 渲染专业单图裁剪舞台：支持裁切框外半透明原图溢出预览、真实相纸/拍立得内框底色、
+    /// 构图网格（三分线/中心十字/对角线）、出血虚线、证件照参考线与人脸关键点叠加。
+    /// </summary>
+    public static SKBitmap RenderSingleCropStageBitmap(
+        PhotoAsset asset,
+        LayoutSlot? sourceSlot,
+        double trimWidthMm,
+        double trimHeightMm,
+        double bleedMm,
+        double cornerRadiusMm,
+        string paperBackgroundHex,
+        Func<PhotoAsset, PhotoEditState, SKBitmap> resolveProcessedBitmap,
+        SheetRenderOptions options,
+        CropGridMode gridMode,
+        bool showOverflowPreview,
+        int targetLongEdgePx,
+        out SingleCropFrameLayout stageLayout)
+    {
+        double safeTrimW = Math.Max(4.0, trimWidthMm);
+        double safeTrimH = Math.Max(4.0, trimHeightMm);
+        double safeBleed = Math.Max(0.0, bleedMm);
+        double safeCorner = Math.Max(0.0, cornerRadiusMm);
+
+        double padMm = showOverflowPreview
+            ? Math.Max(Math.Max(safeTrimW, safeTrimH) * 0.16, safeBleed + Math.Max(safeTrimW, safeTrimH) * 0.05)
+            : 0.0;
+        double stageWmm = safeTrimW + padMm * 2.0;
+        double stageHmm = safeTrimH + padMm * 2.0;
+
+        int clampedLong = Math.Clamp(targetLongEdgePx, 900, 2600);
+        double dpi = clampedLong / (Math.Max(stageWmm, stageHmm) / UnitConverter.MmPerInch);
+        int widthPx = Math.Max(64, UnitConverter.MmToPixelsRounded(stageWmm, dpi));
+        int heightPx = Math.Max(64, UnitConverter.MmToPixelsRounded(stageHmm, dpi));
+        float pxPerMm = (float)(dpi / UnitConverter.MmPerInch);
+
+        var trimRect = new SKRect(
+            (float)(padMm * pxPerMm),
+            (float)(padMm * pxPerMm),
+            (float)((padMm + safeTrimW) * pxPerMm),
+            (float)((padMm + safeTrimH) * pxPerMm));
+        float bleedPx = (float)(safeBleed * pxPerMm);
+        var imageDestRect = new SKRect(
+            trimRect.Left - bleedPx,
+            trimRect.Top - bleedPx,
+            trimRect.Right + bleedPx,
+            trimRect.Bottom + bleedPx);
+
+        stageLayout = new SingleCropFrameLayout(
+            trimRect.Left / widthPx,
+            trimRect.Top / heightPx,
+            trimRect.Width / widthPx,
+            trimRect.Height / heightPx,
+            safeTrimW,
+            safeTrimH,
+            safeBleed);
+
+        var virtualSlot = new LayoutSlot
+        {
+            XMm = padMm,
+            YMm = padMm,
+            WidthMm = safeTrimW,
+            HeightMm = safeTrimH,
+            PhotoAssetId = asset.Id,
+            IdPhotoSpecId = sourceSlot?.IdPhotoSpecId,
+            FitModeOverride = sourceSlot?.EffectiveFitMode,
+            SlotZoom = sourceSlot?.SlotZoom ?? 1.0,
+            SlotPanX = sourceSlot?.SlotPanX ?? 0.0,
+            SlotPanY = sourceSlot?.SlotPanY ?? 0.0,
+            BleedMm = safeBleed,
+            CornerRadiusMm = safeCorner
+        };
+
+        var info = new SKImageInfo(widthPx, heightPx, SKColorType.Bgra8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
+        var bitmap = new SKBitmap(info);
+
+        try
+        {
+            using var canvas = new SKCanvas(bitmap);
+            var paperColor = SKColor.TryParse(paperBackgroundHex, out var pc) ? pc : SKColors.White;
+            var stageBg = showOverflowPreview ? new SKColor(20, 23, 30) : paperColor;
+            canvas.Clear(stageBg);
+
+            var effectiveEdit = BuildEffectiveEdit(asset.EditState, options);
+            var sampling = options.IsInteractiveDrag ? FastDragSampling : PreviewSampling;
+
+            using var processedBmp = resolveProcessedBitmap(asset, effectiveEdit);
+            processedBmp.SetImmutable();
+            using var processedImg = SKImage.FromBitmap(processedBmp);
+
+            // 1. 裁切框外半透明原图预览（让用户清楚看到被裁掉的画面余量）
+            if (showOverflowPreview)
+            {
+                DrawFittedImage(canvas, processedImg, imageDestRect, effectiveEdit, virtualSlot, sampling, options.IsInteractiveDrag);
+
+                using var scrimPaint = new SKPaint { Color = new SKColor(12, 15, 22, 168), Style = SKPaintStyle.Fill };
+                canvas.DrawRect(new SKRect(0, 0, widthPx, heightPx), scrimPaint);
+            }
+
+            // 2. 真实印品内框：填充实际纸张/相框底色并绘制全亮度照片
+            float cornerR = (float)(safeCorner * pxPerMm);
+            canvas.Save();
+            if (cornerR > 0.5f)
+            {
+                using var rrect = new SKRoundRect(trimRect, cornerR);
+                canvas.ClipRoundRect(rrect, SKClipOperation.Intersect, true);
+            }
+            else
+            {
+                canvas.ClipRect(trimRect);
+            }
+
+            using (var paperFill = new SKPaint { Color = paperColor, Style = SKPaintStyle.Fill })
+            {
+                canvas.DrawRect(trimRect, paperFill);
+            }
+
+            DrawFittedImage(canvas, processedImg, imageDestRect, effectiveEdit, virtualSlot, sampling, options.IsInteractiveDrag);
+
+            // 人脸关键点叠加
+            if (options.IsScreenPreview && options.ShowFaceLandmarksOnSelected &&
+                options.SingleViewDetectedFaces is { Count: > 0 } faces &&
+                options.SingleViewSourceWidth > 0 && options.SingleViewSourceHeight > 0)
+            {
+                DrawDetectedFaceLandmarks(
+                    canvas,
+                    imageDestRect,
+                    effectiveEdit,
+                    virtualSlot,
+                    faces,
+                    options.SingleViewSourceWidth,
+                    options.SingleViewSourceHeight,
+                    pxPerMm);
+            }
+
+            // 证件照构图参考线
+            if (options.IsScreenPreview && options.ShowIdGuidelinesOnSelected &&
+                !string.IsNullOrEmpty(virtualSlot.IdPhotoSpecId))
+            {
+                var idSpec = IdPhotoSpec.BuiltInSpecs.FirstOrDefault(s => s.Id == virtualSlot.IdPhotoSpecId);
+                if (idSpec != null && idSpec.HeadHeightMaxMm > 0)
+                {
+                    DrawIdPhotoGuidelines(canvas, trimRect, idSpec, 0.0, pxPerMm);
+                }
+            }
+
+            // 构图辅助网格（三分线 / 中心十字 / 对角线）
+            if (gridMode != CropGridMode.None)
+            {
+                DrawCropCompositionGrid(canvas, trimRect, gridMode);
+            }
+
+            canvas.Restore();
+
+            // 3. 出血区提示虚线（开启框外预览且格位含出血时可见）
+            if (showOverflowPreview && options.ShowBleedOverlay && bleedPx > 0.5f)
+            {
+                using var bleedDash = SKPathEffect.CreateDash([6f, 4f], 0);
+                using var bleedPaint = new SKPaint
+                {
+                    Color = new SKColor(59, 130, 246, 175),
+                    Style = SKPaintStyle.Stroke,
+                    StrokeWidth = 1.5f,
+                    PathEffect = bleedDash,
+                    IsAntialias = true
+                };
+                canvas.DrawRect(imageDestRect, bleedPaint);
+            }
+
+            // 4. 裁剪外框线与四角标尺护角
+            DrawCropFrameChrome(canvas, trimRect, cornerR);
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+
+        if (options.IsScreenPreview && options.SoftProofIccBytes is { Length: > 0 })
+        {
+            using var original = bitmap;
+            bitmap = ExifAndColorHelper.ApplySoftProofIcc(original, options.SoftProofIccBytes, fastPreviewLut: true, options.SoftProofOptions);
+        }
+
+        return bitmap;
+    }
+
+    private static void DrawCropCompositionGrid(SKCanvas canvas, SKRect rect, CropGridMode mode)
+    {
+        float strokeW = Math.Clamp(Math.Min(rect.Width, rect.Height) / 680f, 1.0f, 2.0f);
+        using var haloPaint = new SKPaint
+        {
+            Color = new SKColor(0, 0, 0, 95),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = strokeW + 1.4f,
+            IsAntialias = true
+        };
+        using var linePaint = new SKPaint
+        {
+            Color = new SKColor(255, 255, 255, 175),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = strokeW,
+            IsAntialias = true
+        };
+
+        void DrawDualLine(float x1, float y1, float x2, float y2)
+        {
+            canvas.DrawLine(x1, y1, x2, y2, haloPaint);
+            canvas.DrawLine(x1, y1, x2, y2, linePaint);
+        }
+
+        if (mode is CropGridMode.RuleOfThirds or CropGridMode.Diagonals)
+        {
+            float x1 = rect.Left + rect.Width / 3f;
+            float x2 = rect.Left + rect.Width * 2f / 3f;
+            float y1 = rect.Top + rect.Height / 3f;
+            float y2 = rect.Top + rect.Height * 2f / 3f;
+            DrawDualLine(x1, rect.Top, x1, rect.Bottom);
+            DrawDualLine(x2, rect.Top, x2, rect.Bottom);
+            DrawDualLine(rect.Left, y1, rect.Right, y1);
+            DrawDualLine(rect.Left, y2, rect.Right, y2);
+        }
+
+        if (mode == CropGridMode.Diagonals)
+        {
+            DrawDualLine(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            DrawDualLine(rect.Right, rect.Top, rect.Left, rect.Bottom);
+        }
+
+        if (mode == CropGridMode.CenterCross)
+        {
+            DrawDualLine(rect.MidX, rect.Top, rect.MidX, rect.Bottom);
+            DrawDualLine(rect.Left, rect.MidY, rect.Right, rect.MidY);
+            float r = Math.Clamp(Math.Min(rect.Width, rect.Height) * 0.025f, 8f, 20f);
+            canvas.DrawCircle(rect.MidX, rect.MidY, r, haloPaint);
+            canvas.DrawCircle(rect.MidX, rect.MidY, r, linePaint);
+        }
+    }
+
+    private static void DrawCropFrameChrome(SKCanvas canvas, SKRect trimRect, float cornerR)
+    {
+        float strokeW = Math.Clamp(Math.Min(trimRect.Width, trimRect.Height) / 520f, 1.4f, 2.6f);
+        using var outerShadow = new SKPaint
+        {
+            Color = new SKColor(0, 0, 0, 150),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = strokeW + 2.0f,
+            IsAntialias = true
+        };
+        using var borderWhite = new SKPaint
+        {
+            Color = new SKColor(255, 255, 255, 235),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = strokeW,
+            IsAntialias = true
+        };
+
+        if (cornerR > 0.5f)
+        {
+            canvas.DrawRoundRect(trimRect, cornerR, cornerR, outerShadow);
+            canvas.DrawRoundRect(trimRect, cornerR, cornerR, borderWhite);
+        }
+        else
+        {
+            canvas.DrawRect(trimRect, outerShadow);
+            canvas.DrawRect(trimRect, borderWhite);
+        }
+
+        // 四角粗 L 形裁剪框护角
+        float arm = Math.Clamp(Math.Min(trimRect.Width, trimRect.Height) * 0.055f, 14f, 34f);
+        float bracketW = Math.Clamp(strokeW * 2.1f, 3.0f, 5.2f);
+        using var bracketShadow = new SKPaint
+        {
+            Color = new SKColor(0, 0, 0, 150),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = bracketW + 2.0f,
+            StrokeCap = SKStrokeCap.Square,
+            IsAntialias = true
+        };
+        using var bracketPaint = new SKPaint
+        {
+            Color = SKColors.White,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = bracketW,
+            StrokeCap = SKStrokeCap.Square,
+            IsAntialias = true
+        };
+
+        void DrawCorner(float cx, float cy, float dx, float dy)
+        {
+            canvas.DrawLine(cx, cy, cx + dx * arm, cy, bracketShadow);
+            canvas.DrawLine(cx, cy, cx, cy + dy * arm, bracketShadow);
+            canvas.DrawLine(cx, cy, cx + dx * arm, cy, bracketPaint);
+            canvas.DrawLine(cx, cy, cx, cy + dy * arm, bracketPaint);
+        }
+
+        DrawCorner(trimRect.Left, trimRect.Top, 1, 1);
+        DrawCorner(trimRect.Right, trimRect.Top, -1, 1);
+        DrawCorner(trimRect.Left, trimRect.Bottom, 1, -1);
+        DrawCorner(trimRect.Right, trimRect.Bottom, -1, -1);
+    }
+
     public static void RenderToCanvas(
         SKCanvas canvas,
         PrintSheet sheet,
@@ -474,11 +776,11 @@ public static class SheetRenderer
             ? Math.Max(destRect.Width / effW, destRect.Height / effH)
             : Math.Min(destRect.Width / effW, destRect.Height / effH);
 
-        float zoom = (float)Math.Clamp(edit.Zoom * slot.SlotZoom, 0.5, 8.0);
+        float zoom = (float)CropGeometryHelper.ClampEffectiveZoom(edit.Zoom * slot.SlotZoom);
         float scale = baseScale * zoom;
 
-        float panX = (float)Math.Clamp(edit.PanX + slot.SlotPanX, -1.5, 1.5) * destRect.Width * 0.5f;
-        float panY = (float)Math.Clamp(edit.PanY + slot.SlotPanY, -1.5, 1.5) * destRect.Height * 0.5f;
+        float panX = (float)CropGeometryHelper.ClampEffectivePan(edit.PanX + slot.SlotPanX) * destRect.Width * 0.5f;
+        float panY = (float)CropGeometryHelper.ClampEffectivePan(edit.PanY + slot.SlotPanY) * destRect.Height * 0.5f;
 
         canvas.Save();
         canvas.Translate(destRect.MidX + panX, destRect.MidY + panY);

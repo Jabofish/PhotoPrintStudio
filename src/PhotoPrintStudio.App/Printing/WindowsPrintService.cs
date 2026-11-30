@@ -263,9 +263,19 @@ public sealed class WindowsPrintService : IPrintService
         int printDpi = 300,
         bool duplexMirrorBackSide = false,
         double outputSharpeningAmount = 0.0,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        PrintSheetsWithConfirmation(sheets, assetsById, resolveFullResBitmap, printerName, calibration, copies,
+            printDpi, duplexMirrorBackSide, outputSharpeningAmount, cancellationToken, static _ => true);
+
+    public bool PrintSheetsWithConfirmation(
+        IReadOnlyList<PrintSheet> sheets,
+        IReadOnlyDictionary<string, PhotoAsset> assetsById,
+        Func<PhotoAsset, PhotoEditState, SKBitmap> resolveFullResBitmap,
+        string printerName, PrinterCalibrationProfile calibration, short copies, int printDpi,
+        bool duplexMirrorBackSide, double outputSharpeningAmount, CancellationToken cancellationToken,
+        Func<int, bool> confirm)
     {
-        if (sheets.Count == 0) return;
+        if (sheets.Count == 0) return false;
         cancellationToken.ThrowIfCancellationRequested();
 
         int pageIndex = 0;
@@ -284,6 +294,7 @@ public sealed class WindowsPrintService : IPrintService
 
         var settingsByPaper = new Dictionary<(double Width, double Height, bool Borderless), PreparedOutput>();
         var outputs = new PreparedOutput[sheets.Count];
+        int uncalibratedPageCount = 0;
         for (int i = 0; i < sheets.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -296,11 +307,15 @@ public sealed class WindowsPrintService : IPrintService
                     savedPreferredPaper, systemDefaultPaper, key.Borderless, printDpi);
                 settingsByPaper.Add(key, settings);
             }
-            RequireMeasuredBorderless(sheet, printerName, settings, calibration);
+            if (IsUncalibratedBorderless(printerName, settings, calibration))
+                uncalibratedPageCount++;
             ValidatePrintableSlots(sheet, settings.PaperBounds, settings.PrintableBounds,
                 calibration.ForOutput(settings.CalibrationKey), duplexMirrorBackSide, printDpi);
             outputs[i] = settings;
         }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!confirm(uncalibratedPageCount)) return false;
+        cancellationToken.ThrowIfCancellationRequested();
         doc.PrinterSettings.Copies = Math.Max((short)1, copies);
         doc.DefaultPageSettings = outputs[0].Settings;
 
@@ -356,6 +371,7 @@ public sealed class WindowsPrintService : IPrintService
 
         doc.Print();
         cancellationToken.ThrowIfCancellationRequested();
+        return true;
     }
 
     public string GetGeometryCalibrationKey(PrintSheet sheet, string printerName, PrinterCalibrationProfile calibration, int dpi)
@@ -443,17 +459,13 @@ public sealed class WindowsPrintService : IPrintService
 
     private sealed record PreparedOutput(PageSettings Settings, RectangleF PaperBounds, RectangleF PrintableBounds, string CalibrationKey);
 
-    private static void RequireMeasuredBorderless(PrintSheet sheet, string printerName, PreparedOutput output,
-        PrinterCalibrationProfile calibration)
-    {
-        if (IsKnownVirtualPrinter(printerName) ||
-            calibration.GeometryByOutput.GetValueOrDefault(output.CalibrationKey) is { HasMeasuredScale: true })
-            return;
+    internal static bool IsUncalibratedBorderless(string printerName, string paperName, bool printsToPaperEdge,
+        bool hasMeasuredScale) => !IsKnownVirtualPrinter(printerName) && !hasMeasuredScale &&
+        (printsToPaperEdge || IsBorderlessPaperName(paperName));
 
-        if (IsBorderlessPaperName(output.Settings.PaperSize.PaperName) ||
-            output.PrintableBounds == output.PaperBounds)
-            throw new InvalidOperationException($"{sheet.SheetName} 的当前无边距设置还没有实测尺寸。请在打印校准中用同样的纸型、方向和驱动设置打印测试卡，输入实测长度后保存。");
-    }
+    private static bool IsUncalibratedBorderless(string printerName, PreparedOutput output, PrinterCalibrationProfile calibration) =>
+        IsUncalibratedBorderless(printerName, output.Settings.PaperSize.PaperName, output.PrintableBounds == output.PaperBounds,
+            calibration.GeometryByOutput.GetValueOrDefault(output.CalibrationKey) is { HasMeasuredScale: true });
 
     private static PreparedOutput PrepareOutput(
         PrinterSettings printerSettings,

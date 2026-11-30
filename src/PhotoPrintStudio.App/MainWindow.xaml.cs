@@ -26,8 +26,23 @@ public partial class MainWindow : Window
     private bool _deferAssetMultiSelectReset;
     private bool _selectingFromAssetList;
     private bool _importInProgress;
+    private bool _closingWorkspace;
+    private bool _workspaceCloseApproved;
     private GridLength? _expandedAssetTrayHeight;
     private bool _isPanningSingle;
+    private Point _singlePanStartMouse;
+    private double _singlePanStartEditX;
+    private double _singlePanStartEditY;
+    private bool _isScalingSingleCorner;
+    private int _activeSingleCornerIndex = -1;
+    private int _hoveredSingleCornerIndex = -1;
+    private Point _singleScaleCenter;
+    private double _singleScaleStartDist;
+    private double _singleScaleStartZoom;
+    private double? _activeSnapLineX;
+    private double? _activeSnapLineY;
+    private readonly System.Windows.Threading.DispatcherTimer _coalescedCropUndoTimer;
+    private bool _isCoalescedCropUndoOpen;
     private (PrintSheet Sheet, LayoutSlot Slot, string AssetId)? _overviewDrag;
     private (PrintSheet Sheet, LayoutSlot SourceSlot)? _slotSwapDrag;
     private LayoutSlot? _slotSwapTarget;
@@ -48,19 +63,32 @@ public partial class MainWindow : Window
         _viewBeforeCompare = vm.ViewMode;
         DataContext = _vm;
         InitializeComponent();
+        _coalescedCropUndoTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(420)
+        };
+        _coalescedCropUndoTimer.Tick += (_, _) => FlushCoalescedCropUndo();
         RightInspector.AddHandler(Mouse.QueryCursorEvent, new QueryCursorEventHandler(RightInspector_QueryCursor), handledEventsToo: true);
         InitializeTrayInteractions();
         Deactivated += (_, _) => _vm.IsHoldingCompare = false;
-        if (confirmOnClose) Closing += (_, e) =>
+        if (confirmOnClose) Closing += async (_, e) =>
         {
-            if (e.Cancel) return;
+            if (e.Cancel || _workspaceCloseApproved || _vm.IsStartupWorkspaceBusy) return;
+            e.Cancel = true;
+            if (_closingWorkspace) return;
             if (_vm.IsPrinting || _vm.IsExportBusy)
             {
-                e.Cancel = true;
                 _vm.ShowToast(_vm.IsPrinting ? "正在提交打印任务，请稍候。" : "正在执行导出任务，请先等待完成或点击取消。");
                 return;
             }
-            e.Cancel = !_vm.TryCloseWorkspace();
+            _closingWorkspace = true;
+            try
+            {
+                if (!await _vm.TryCloseWorkspaceAsync() || _vm.IsExportBusy || _vm.IsPrinting) return;
+                _workspaceCloseApproved = true;
+                _ = Dispatcher.BeginInvoke(Close);
+            }
+            finally { _closingWorkspace = false; }
         };
 
         HwndSource? hwndSource = null;
@@ -75,6 +103,7 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            FlushCoalescedCropUndo();
             _vm.PropertyChanged -= Vm_PropertyChanged;
             hwndSource?.RemoveHook(HandleWindowMessage);
         };
@@ -104,28 +133,46 @@ public partial class MainWindow : Window
 
     private void Vm_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(MainViewModel.IsStartupWorkspaceBusy) && !_vm.IsStartupWorkspaceBusy)
+            Dispatcher.BeginInvoke(() => ViewportHost.Focus(), System.Windows.Threading.DispatcherPriority.Input);
+
         if (e.PropertyName == nameof(MainViewModel.IsAiModelLoading) && _vm.IsAiModelLoading)
         {
             _pagePreviewTimer.Stop();
             _pagePreviewCancellation?.Cancel();
         }
+        if ((e.PropertyName is nameof(MainViewModel.ViewMode) or nameof(MainViewModel.ActiveSheet) or nameof(MainViewModel.SelectedAsset)) &&
+            CanvasPreviewImage.IsMouseCaptured)
+        {
+            CanvasPreviewImage.ReleaseMouseCapture();
+        }
         if (e.PropertyName == nameof(MainViewModel.ViewMode))
         {
+            FlushCoalescedCropUndo();
             if (_vm.ViewMode != CanvasViewMode.SplitCompare)
                 _viewBeforeCompare = _vm.ViewMode;
             _manualZoom = 1.0;
+            _hoveredSingleCornerIndex = -1;
+            _activeSnapLineX = null;
+            _activeSnapLineY = null;
         }
 
         if ((e.PropertyName == nameof(MainViewModel.IsTwoPointStraightenActive) && !_vm.IsTwoPointStraightenActive) ||
             e.PropertyName is nameof(MainViewModel.ActiveSheet) or nameof(MainViewModel.SelectedAsset))
         {
+            FlushCoalescedCropUndo();
             _firstHorizonPoint = null;
             _hoveredSlotId = null;
+            _hoveredSingleCornerIndex = -1;
+            _activeSnapLineX = null;
+            _activeSnapLineY = null;
             OverlayMarksCanvas.Children.Clear();
         }
         if (e.PropertyName is nameof(MainViewModel.ActiveSheet) or
             nameof(MainViewModel.ViewMode) or
             nameof(MainViewModel.CanvasPreviewBitmap) or
+            nameof(MainViewModel.ActiveSingleCropLayout) or
+            nameof(MainViewModel.ShowCropOverflowPreview) or
             nameof(MainViewModel.ShowRulers) or
             nameof(MainViewModel.IsDarkTheme))
         {
@@ -223,12 +270,16 @@ public partial class MainWindow : Window
             double w = h * aspect;
             PaperShadowBorder.Width = Math.Max(60, w);
             PaperShadowBorder.Height = Math.Max(60, h);
+            PaperShadowBorder.Background = _vm.ViewMode == CanvasViewMode.SingleRetouchCrop && _vm.ShowCropOverflowPreview
+                ? new SolidColorBrush(Color.FromRgb(20, 23, 30))
+                : Brushes.White;
             RulerCornerBox.Visibility = Visibility.Collapsed;
             TopRuler.Visibility = Visibility.Collapsed;
             LeftRuler.Visibility = Visibility.Collapsed;
         }
         else
         {
+            PaperShadowBorder.Background = Brushes.White;
             var rulerVis = _vm.ShowRulers ? Visibility.Visible : Visibility.Collapsed;
             RulerCornerBox.Visibility = rulerVis;
             TopRuler.Visibility = rulerVis;
@@ -260,6 +311,8 @@ public partial class MainWindow : Window
         ZoomPercentText.Text = Math.Abs(_manualZoom - 1.0) < 0.02 ? "适应" : $"{_manualZoom * 100:0}%";
         OverlayMarksCanvas.Width = PaperShadowBorder.Width;
         OverlayMarksCanvas.Height = PaperShadowBorder.Height;
+        if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop && !_vm.IsTwoPointStraightenActive)
+            RenderSingleCropInteractiveOverlay();
 
         if (PresentationSource.FromVisual(this) != null)
         {
@@ -552,7 +605,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RefreshPrinters_Click(object sender, RoutedEventArgs e) => _vm.RefreshPrinters(_vm.SelectedPrinterName);
+    private async void RefreshPrinters_Click(object sender, RoutedEventArgs e) => await _vm.RefreshPrintersAsync();
 
     private void PrintCopies_Commit(object sender, RoutedEventArgs e)
     {
@@ -693,10 +746,19 @@ public partial class MainWindow : Window
         }
         if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop && Keyboard.Modifiers == ModifierKeys.None)
         {
-            double factor = e.Delta > 0 ? 1.06 : 1 / 1.06;
-            _vm.BeginContinuousEdit();
-            _vm.AdjustPanZoom(0, 0, factor);
-            _vm.EndContinuousEdit();
+            double factor = e.Delta > 0 ? 1.07 : 1.0 / 1.07;
+            var pos = e.GetPosition(CanvasPreviewImage);
+            var frameRect = GetSingleCropImageRectInCanvas();
+            double normX = frameRect.Width > 1
+                ? Math.Clamp((pos.X - (frameRect.Left + frameRect.Width * 0.5)) / (frameRect.Width * 0.5), -1.2, 1.2)
+                : 0.0;
+            double normY = frameRect.Height > 1
+                ? Math.Clamp((pos.Y - (frameRect.Top + frameRect.Height * 0.5)) / (frameRect.Height * 0.5), -1.2, 1.2)
+                : 0.0;
+
+            BeginCoalescedCropUndo();
+            _vm.AdjustZoomAtPoint(factor, normX, normY);
+            RenderSingleCropInteractiveOverlay();
             e.Handled = true;
         }
         else if (Keyboard.Modifiers == ModifierKeys.Control || _vm.ViewMode == CanvasViewMode.SheetOverview)
@@ -704,6 +766,118 @@ public partial class MainWindow : Window
             SetManualZoom(_manualZoom * (e.Delta > 0 ? 1.12 : 1 / 1.12));
             e.Handled = true;
         }
+    }
+
+    private void BeginCoalescedCropUndo()
+    {
+        if (!_isCoalescedCropUndoOpen)
+        {
+            _vm.BeginContinuousEdit();
+            _isCoalescedCropUndoOpen = true;
+        }
+        _coalescedCropUndoTimer.Stop();
+        _coalescedCropUndoTimer.Start();
+    }
+
+    private void FlushCoalescedCropUndo()
+    {
+        _coalescedCropUndoTimer.Stop();
+        if (!_isCoalescedCropUndoOpen) return;
+        _isCoalescedCropUndoOpen = false;
+        _vm.EndContinuousEdit();
+    }
+
+    internal void NudgeSingleCropPan(Key key, double step)
+    {
+        double dx = key switch { Key.Left => -step, Key.Right => step, _ => 0.0 };
+        double dy = key switch { Key.Up => -step, Key.Down => step, _ => 0.0 };
+        if (dx == 0 && dy == 0) return;
+        BeginCoalescedCropUndo();
+        _vm.AdjustPanZoom(dx, dy, 1.0);
+        RenderSingleCropInteractiveOverlay();
+    }
+
+    private void CropAlignMenu_Click(object sender, RoutedEventArgs e)
+    {
+        var items = new object[]
+        {
+            MakeAlignItem("正中对齐", "Center", "0"),
+            new Separator(),
+            MakeAlignItem("左侧对齐", "Left"),
+            MakeAlignItem("右侧对齐", "Right"),
+            MakeAlignItem("顶部对齐", "Top"),
+            MakeAlignItem("底部对齐", "Bottom"),
+            new Separator(),
+            MakeAlignItem("贴齐左上角", "TopLeft"),
+            MakeAlignItem("贴齐右上角", "TopRight"),
+            MakeAlignItem("贴齐左下角", "BottomLeft"),
+            MakeAlignItem("贴齐右下角", "BottomRight")
+        };
+        ShowMenu(sender, items);
+
+        MenuItem MakeAlignItem(string header, string anchor, string gesture = "") => new()
+        {
+            Header = header,
+            InputGestureText = gesture,
+            Command = _vm.AlignCropPhotoCommand,
+            CommandParameter = anchor
+        };
+    }
+
+    private void CropZoomMenu_Click(object sender, RoutedEventArgs e)
+    {
+        (double Zoom, string Label)[] presets =
+        [
+            (0.25, "25%"),
+            (0.50, "50%"),
+            (0.75, "75%"),
+            (CropGeometryHelper.FramedBorderZoom, "88%（留白装裱）"),
+            (1.00, "100%（默认）"),
+            (1.25, "125%"),
+            (1.50, "150%"),
+            (2.00, "200%"),
+            (3.00, "300%"),
+            (4.00, "400%")
+        ];
+        var items = new List<object>();
+        foreach (var (zoom, label) in presets)
+        {
+            var mi = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                IsChecked = Math.Abs(_vm.EditZoom - zoom) < 0.015
+            };
+            double z = zoom;
+            mi.Click += (_, _) => _vm.ApplyCropZoomPresetCommand.Execute(z);
+            items.Add(mi);
+        }
+        ShowMenu(sender, items.ToArray());
+    }
+
+    private void CropGridMenu_Click(object sender, RoutedEventArgs e)
+    {
+        (CropGridMode Mode, string Label)[] options =
+        [
+            (CropGridMode.RuleOfThirds, "三分线（九宫格）"),
+            (CropGridMode.CenterCross, "中心十字线"),
+            (CropGridMode.Diagonals, "九宫格 + 对角线"),
+            (CropGridMode.None, "关闭辅助网格")
+        ];
+        var items = new List<object>();
+        foreach (var (mode, label) in options)
+        {
+            var mi = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                IsChecked = _vm.SingleCropGridMode == mode
+            };
+            var m = mode;
+            mi.Click += (_, _) => _vm.SetCropGridModeCommand.Execute(m);
+            items.Add(mi);
+        }
+        ShowMenu(sender, items.ToArray());
     }
 
     // === 胶片素材条拖拽 & 画布交互 ===
@@ -1151,6 +1325,7 @@ public partial class MainWindow : Window
 
     private async void Window_Drop(object sender, DragEventArgs e)
     {
+        if (_vm.IsStartupWorkspaceBusy) return;
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
@@ -1353,6 +1528,7 @@ public partial class MainWindow : Window
                 return;
             }
             _isDraggingSplit = true;
+            BeginCanvasDrag(editPhoto: false);
             CanvasPreviewImage.CaptureMouse();
             CanvasPreviewImage.Cursor = Cursors.SizeWE;
             _vm.SplitCompareRatio = Math.Clamp(pos.X / Math.Max(1, CanvasPreviewImage.ActualWidth), 0.05, 0.95);
@@ -1361,19 +1537,42 @@ public partial class MainWindow : Window
 
         if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop)
         {
+            FlushCoalescedCropUndo();
             if (_vm.IsTwoPointStraightenActive)
             {
                 HandleTwoPointStraightenClick(pos);
                 return;
             }
+
+            int cornerIdx = HitTestSingleCropCorner(pos, out var cornerCenter);
+            if (cornerIdx >= 0)
+            {
+                _isScalingSingleCorner = true;
+                _activeSingleCornerIndex = cornerIdx;
+                _singleScaleCenter = cornerCenter;
+                _singleScaleStartDist = Math.Max(8.0, (pos - cornerCenter).Length);
+                _singleScaleStartZoom = _vm.EditZoom;
+                BeginCanvasDrag();
+                CanvasPreviewImage.CaptureMouse();
+                CanvasPreviewImage.Cursor = GetCornerResizeCursor(pos, cornerCenter);
+                RenderSingleCropInteractiveOverlay();
+                return;
+            }
+
             if (e.ClickCount == 2)
             {
                 _vm.SetViewModeCommand.Execute(CanvasViewMode.SheetOverview);
                 return;
             }
+
             _isPanningSingle = true;
             _lastMousePos = pos;
-            _vm.BeginContinuousEdit();
+            _singlePanStartMouse = pos;
+            _singlePanStartEditX = _vm.EditPanX;
+            _singlePanStartEditY = _vm.EditPanY;
+            _activeSnapLineX = null;
+            _activeSnapLineY = null;
+            BeginCanvasDrag();
             CanvasPreviewImage.CaptureMouse();
             CanvasPreviewImage.Cursor = Cursors.Hand;
         }
@@ -1388,12 +1587,34 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_isScalingSingleCorner)
+        {
+            double curDist = Math.Max(4.0, (pos - _singleScaleCenter).Length);
+            double nextZoom = _singleScaleStartZoom * (curDist / Math.Max(8.0, _singleScaleStartDist));
+            _vm.SetEditZoomDirect(nextZoom);
+            RenderSingleCropInteractiveOverlay();
+            return;
+        }
+
         if (_isPanningSingle)
         {
-            double dx = (pos.X - _lastMousePos.X) / Math.Max(1, CanvasPreviewImage.ActualWidth) * 2.0;
-            double dy = (pos.Y - _lastMousePos.Y) / Math.Max(1, CanvasPreviewImage.ActualHeight) * 2.0;
+            var frameRect = GetSingleCropImageRectInCanvas();
+            Vector deltaPx = pos - _singlePanStartMouse;
+            if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+            {
+                if (Math.Abs(deltaPx.X) >= Math.Abs(deltaPx.Y))
+                    deltaPx.Y = 0;
+                else
+                    deltaPx.X = 0;
+            }
+            double candX = _singlePanStartEditX + deltaPx.X / Math.Max(1.0, frameRect.Width) * 2.0;
+            double candY = _singlePanStartEditY + deltaPx.Y / Math.Max(1.0, frameRect.Height) * 2.0;
+            double threshX = 12.0 / Math.Max(40.0, frameRect.Width);
+            double threshY = 12.0 / Math.Max(40.0, frameRect.Height);
+            bool enableSnap = !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
+            (_activeSnapLineX, _activeSnapLineY) = _vm.ApplyPanWithOptionalSnap(candX, candY, enableSnap, threshX, threshY);
             _lastMousePos = pos;
-            _vm.AdjustPanZoom(dx, dy, 1.0);
+            RenderSingleCropInteractiveOverlay();
             return;
         }
 
@@ -1425,7 +1646,7 @@ public partial class MainWindow : Window
             {
                 if (Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance &&
                     Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
-                _vm.BeginContinuousEdit();
+                BeginCanvasDrag();
                 _isPanningOverview = true;
             }
 
@@ -1455,10 +1676,28 @@ public partial class MainWindow : Window
         }
         else
         {
-            CanvasPreviewImage.Cursor = _vm.IsTwoPointStraightenActive ? Cursors.Cross
-                : _vm.ViewMode == CanvasViewMode.SplitCompare ? Cursors.SizeWE : Cursors.Hand;
-            if (_vm.IsTwoPointStraightenActive && _firstHorizonPoint is { } p1)
-                RenderTwoPointStraightenGuide(p1, pos);
+            if (_vm.IsTwoPointStraightenActive)
+            {
+                CanvasPreviewImage.Cursor = Cursors.Cross;
+                if (_firstHorizonPoint is { } p1)
+                    RenderTwoPointStraightenGuide(p1, pos);
+            }
+            else if (_vm.ViewMode == CanvasViewMode.SplitCompare)
+            {
+                CanvasPreviewImage.Cursor = Cursors.SizeWE;
+            }
+            else
+            {
+                int hitCorner = HitTestSingleCropCorner(pos, out var cornerCenter);
+                CanvasPreviewImage.Cursor = hitCorner >= 0
+                    ? GetCornerResizeCursor(pos, cornerCenter)
+                    : Cursors.Hand;
+                if (hitCorner != _hoveredSingleCornerIndex)
+                {
+                    _hoveredSingleCornerIndex = hitCorner;
+                    RenderSingleCropInteractiveOverlay();
+                }
+            }
         }
     }
 
@@ -1476,6 +1715,12 @@ public partial class MainWindow : Window
             OverlayMarksCanvas.Children.Clear();
             DrawPointMarker(p1);
             return;
+        }
+        if (_hoveredSingleCornerIndex >= 0)
+        {
+            _hoveredSingleCornerIndex = -1;
+            if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop && !_vm.IsTwoPointStraightenActive)
+                RenderSingleCropInteractiveOverlay();
         }
         if (_hoveredSlotId != null)
         {
@@ -1547,13 +1792,29 @@ public partial class MainWindow : Window
 
     private void CanvasPreviewImage_LostMouseCapture(object sender, MouseEventArgs e) => FinishCanvasDrag();
 
+    private void BeginCanvasDrag(bool editPhoto = true)
+    {
+        _vm.BeginCanvasDrag(editPhoto);
+        RenderOptions.SetBitmapScalingMode(CanvasPreviewImage, BitmapScalingMode.LowQuality);
+    }
+
     private void FinishCanvasDrag()
     {
-        if (_isPanningSingle || _isPanningOverview)
+        bool wasSingleCropDrag = _isPanningSingle || _isScalingSingleCorner;
+        if (wasSingleCropDrag || _isPanningOverview || _isDraggingSplit)
         {
             _isPanningSingle = false;
+            _isScalingSingleCorner = false;
+            _activeSingleCornerIndex = -1;
+            _activeSnapLineX = null;
+            _activeSnapLineY = null;
             _isPanningOverview = false;
-            _vm.EndContinuousEdit();
+            _vm.EndCanvasDrag();
+            RenderOptions.SetBitmapScalingMode(CanvasPreviewImage, BitmapScalingMode.HighQuality);
+        }
+        if (wasSingleCropDrag && _vm.ViewMode == CanvasViewMode.SingleRetouchCrop && !_vm.IsTwoPointStraightenActive)
+        {
+            RenderSingleCropInteractiveOverlay();
         }
         if (_slotSwapDrag != null)
         {
@@ -1564,6 +1825,182 @@ public partial class MainWindow : Window
         }
         _overviewDrag = null;
         _isDraggingSplit = false;
+    }
+
+    private (double Width, double Height) GetCanvasOverlaySize()
+    {
+        double w = !double.IsNaN(OverlayMarksCanvas.Width) && OverlayMarksCanvas.Width > 1
+            ? OverlayMarksCanvas.Width
+            : CanvasPreviewImage.ActualWidth;
+        double h = !double.IsNaN(OverlayMarksCanvas.Height) && OverlayMarksCanvas.Height > 1
+            ? OverlayMarksCanvas.Height
+            : CanvasPreviewImage.ActualHeight;
+        return (w, h);
+    }
+
+    private Rect GetSingleCropFrameRectInCanvas()
+    {
+        var (rawW, rawH) = GetCanvasOverlaySize();
+        double w = Math.Max(1.0, rawW);
+        double h = Math.Max(1.0, rawH);
+        var layout = _vm.ActiveSingleCropLayout;
+        if (layout.FrameWidthNorm <= 0.01f || layout.FrameHeightNorm <= 0.01f)
+            return new Rect(0, 0, w, h);
+        return new Rect(
+            layout.FrameLeftNorm * w,
+            layout.FrameTopNorm * h,
+            layout.FrameWidthNorm * w,
+            layout.FrameHeightNorm * h);
+    }
+
+    private Rect GetSingleCropImageRectInCanvas()
+    {
+        var frame = GetSingleCropFrameRectInCanvas();
+        var layout = _vm.ActiveSingleCropLayout;
+        frame.Inflate(frame.Width * layout.BleedMm / layout.TrimWidthMm,
+            frame.Height * layout.BleedMm / layout.TrimHeightMm);
+        return frame;
+    }
+
+    private int HitTestSingleCropCorner(Point pos, out Point photoCenter)
+    {
+        photoCenter = default;
+        var (w, h) = GetCanvasOverlaySize();
+        if (w <= 1 || h <= 1) return -1;
+
+        var corners = _vm.ComputeSingleCropPhotoCornersInCanvas(w, h);
+        if (corners.Length != 4) return -1;
+
+        photoCenter = new Point((corners[0].X + corners[2].X) * 0.5, (corners[0].Y + corners[2].Y) * 0.5);
+        const double hitRadius = 11.5;
+        int bestIdx = -1;
+        double bestDist = hitRadius;
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (corners[i].X < -8 || corners[i].X > w + 8 || corners[i].Y < -8 || corners[i].Y > h + 8)
+                continue;
+            double d = double.Hypot(pos.X - corners[i].X, pos.Y - corners[i].Y);
+            if (d <= bestDist)
+            {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private static Cursor GetCornerResizeCursor(Point corner, Point center)
+    {
+        double angle = Math.Atan2(corner.Y - center.Y, corner.X - center.X) * 180.0 / Math.PI;
+        double norm = ((angle % 180.0) + 180.0) % 180.0;
+        return (norm < 90.0) ? Cursors.SizeNWSE : Cursors.SizeNESW;
+    }
+
+    private void RenderSingleCropInteractiveOverlay()
+    {
+        if (_vm.IsTwoPointStraightenActive || _vm.ViewMode != CanvasViewMode.SingleRetouchCrop)
+            return;
+
+        OverlayMarksCanvas.Children.Clear();
+        var (w, h) = GetCanvasOverlaySize();
+        if (w <= 1 || h <= 1) return;
+
+        var frameRect = GetSingleCropFrameRectInCanvas();
+        var corners = _vm.ComputeSingleCropPhotoCornersInCanvas(w, h);
+
+        // 1. 照片边界虚线与可见四角缩放控制点（缩小或适应留白时可直接拖拽角点缩放）
+        if (corners.Length == 4)
+        {
+            bool anyCornerVisible = corners.Any(c => c.X >= -6 && c.X <= w + 6 && c.Y >= -6 && c.Y <= h + 6);
+            if (anyCornerVisible)
+            {
+                var poly = new Polygon
+                {
+                    Points = new PointCollection(corners.Select(c => new Point(c.X, c.Y))),
+                    Stroke = new SolidColorBrush(Color.FromArgb(_isScalingSingleCorner ? (byte)220 : (byte)155, 59, 130, 246)),
+                    StrokeThickness = _isScalingSingleCorner ? 1.5 : 1.1,
+                    StrokeDashArray = [4, 3],
+                    IsHitTestVisible = false
+                };
+                OverlayMarksCanvas.Children.Add(poly);
+
+                for (int i = 0; i < 4; i++)
+                {
+                    if (corners[i].X < -6 || corners[i].X > w + 6 || corners[i].Y < -6 || corners[i].Y > h + 6)
+                        continue;
+                    bool active = i == _activeSingleCornerIndex || i == _hoveredSingleCornerIndex;
+                    double size = active ? 11.0 : 8.5;
+                    var handle = new Ellipse
+                    {
+                        Width = size,
+                        Height = size,
+                        Fill = active ? new SolidColorBrush(Color.FromRgb(59, 130, 246)) : Brushes.White,
+                        Stroke = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
+                        StrokeThickness = 1.8,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(handle, corners[i].X - size * 0.5);
+                    Canvas.SetTop(handle, corners[i].Y - size * 0.5);
+                    OverlayMarksCanvas.Children.Add(handle);
+                }
+            }
+        }
+
+        // 2. 拖动平移时的磁吸对齐参考线（居中或贴边时实时高亮）
+        if (_isPanningSingle)
+        {
+            var snapBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+            if (_activeSnapLineX is { } sx)
+            {
+                double lineX = frameRect.Left + (sx + 1.0) * 0.5 * frameRect.Width;
+                OverlayMarksCanvas.Children.Add(new Line
+                {
+                    X1 = lineX, Y1 = frameRect.Top,
+                    X2 = lineX, Y2 = frameRect.Bottom,
+                    Stroke = snapBrush,
+                    StrokeThickness = 1.6,
+                    IsHitTestVisible = false
+                });
+            }
+            if (_activeSnapLineY is { } sy)
+            {
+                double lineY = frameRect.Top + (sy + 1.0) * 0.5 * frameRect.Height;
+                OverlayMarksCanvas.Children.Add(new Line
+                {
+                    X1 = frameRect.Left, Y1 = lineY,
+                    X2 = frameRect.Right, Y2 = lineY,
+                    Stroke = snapBrush,
+                    StrokeThickness = 1.6,
+                    IsHitTestVisible = false
+                });
+            }
+        }
+
+        // 3. 拖拽或缩放角点时的轻量 HUD 数值反馈
+        if (_isScalingSingleCorner || _isPanningSingle)
+        {
+            string hudText = _isScalingSingleCorner
+                ? $"缩放 {_vm.EditZoom * 100:0}%"
+                : $"偏移 {_vm.EditPanX:+0.00;-0.00;0.00}, {_vm.EditPanY:+0.00;-0.00;0.00}";
+            var badge = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(205, 15, 23, 42)),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(7, 3, 7, 3),
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = hudText,
+                    Foreground = Brushes.White,
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            Canvas.SetLeft(badge, Math.Max(6, frameRect.Left + 8));
+            Canvas.SetTop(badge, Math.Max(6, frameRect.Top + 8));
+            OverlayMarksCanvas.Children.Add(badge);
+        }
     }
 
     private void CanvasPreviewImage_ContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -1579,10 +2016,18 @@ public partial class MainWindow : Window
             if (_vm.HasSelectedAsset)
             {
                 menu.Items.Add(new Separator());
+                menu.Items.Add(new MenuItem { Header = "填满格位 (Cover)", InputGestureText = "C", Command = _vm.ApplyCropPresetFillCommand });
+                menu.Items.Add(new MenuItem { Header = "完整适应 (Contain)", InputGestureText = "F", Command = _vm.ApplyCropPresetFitCommand });
+                menu.Items.Add(new MenuItem { Header = "均匀留白装裱 (88%)", Command = _vm.ApplyCropPresetFramedCommand });
+                menu.Items.Add(new MenuItem { Header = "正中对齐", InputGestureText = "0", Command = _vm.CenterCropPanCommand });
+                menu.Items.Add(new MenuItem { Header = "旋转以适配格位方向", Command = _vm.AutoOrientPhotoToSlotCommand });
+                menu.Items.Add(new Separator());
                 menu.Items.Add(new MenuItem { Header = "逆时针旋转 90°", InputGestureText = "Ctrl+[", Command = _vm.RotateQuarterLeftCommand });
                 menu.Items.Add(new MenuItem { Header = "顺时针旋转 90°", InputGestureText = "Ctrl+]", Command = _vm.RotateQuarterRightCommand });
                 menu.Items.Add(new MenuItem { Header = "水平镜像翻转", Command = _vm.ToggleFlipHorizontalCommand });
-                menu.Items.Add(new MenuItem { Header = "重置裁剪与旋转", Command = _vm.ResetCropGeometryCommand, IsEnabled = _vm.HasCropGeometryEdits });
+                menu.Items.Add(new MenuItem { Header = "垂直翻转", Command = _vm.ToggleFlipVerticalCommand });
+                menu.Items.Add(new MenuItem { Header = "两点水平拉直", InputGestureText = "Shift+T", Command = _vm.ToggleTwoPointStraightenCommand });
+                menu.Items.Add(new MenuItem { Header = "重置裁剪与旋转", InputGestureText = "Shift+R", Command = _vm.ResetCropGeometryCommand, IsEnabled = _vm.HasCropGeometryEdits });
                 menu.Items.Add(new Separator());
                 menu.Items.Add(new MenuItem { Header = "复制调色参数", InputGestureText = "Ctrl+C", Command = _vm.CopyColorParametersCommand });
                 menu.Items.Add(new MenuItem { Header = "粘贴调色参数", InputGestureText = "Ctrl+V", Command = _vm.PasteColorToSelectedCommand, IsEnabled = _vm.CanPasteColorToSelected });
@@ -1616,9 +2061,14 @@ public partial class MainWindow : Window
             menu.Items.Add(new MenuItem { Header = "顺时针旋转 90°", InputGestureText = "Ctrl+]", Command = _vm.RotateQuarterRightCommand });
             menu.Items.Add(new MenuItem { Header = "旋转以适配格位方向", Command = _vm.AutoOrientPhotoToSlotCommand });
             menu.Items.Add(new MenuItem { Header = "水平镜像翻转", Command = _vm.ToggleFlipHorizontalCommand });
-            var fitToggle = new MenuItem { Header = _vm.IsCoverFitMode ? "切换为完整显示（留白）" : "切换为裁切填满格位" };
-            fitToggle.Click += (_, _) => _vm.IsCoverFitMode = !_vm.IsCoverFitMode;
+            var fitToggle = new MenuItem { Header = _vm.IsCoverFitMode ? "完整适应（不裁切留白）" : "裁切填满格位" };
+            fitToggle.Click += (_, _) =>
+            {
+                if (_vm.IsCoverFitMode) _vm.ApplyCropPresetFitCommand.Execute(null);
+                else _vm.ApplyCropPresetFillCommand.Execute(null);
+            };
             menu.Items.Add(fitToggle);
+            menu.Items.Add(new MenuItem { Header = "均匀留白装裱 (88%)", Command = _vm.ApplyCropPresetFramedCommand });
             if (slot.PolaroidStyle == null)
             {
                 var editCaption = new MenuItem { Header = string.IsNullOrWhiteSpace(slot.CustomCaption) ? "添加格位标注…" : "编辑格位标注…" };

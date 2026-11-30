@@ -372,6 +372,7 @@ public partial class MainViewModel
         bool acquired = false;
         bool committed = false;
         string? preparedAssetId = null;
+        WorkspaceActivity? activity = null;
         try
         {
             await _hotFolderIngestGate.WaitAsync(token);
@@ -398,6 +399,8 @@ public partial class MainViewModel
             {
                 if (token.IsCancellationRequested) return;
                 alreadyInPool = Assets.Any(a => string.Equals(a.Asset.FilePath, fullPath, StringComparison.OrdinalIgnoreCase));
+                if (alreadyInPool) return;
+                activity = BeginActivity($"正在接收照片：{Path.GetFileName(fullPath)}");
                 settingsSnap = _hotFolderSettings.Clone();
                 cloneSourceEdit = CurrentEdit?.Clone();
                 presetSnap = HotFolderSelectedColorPreset?.Parameters.Clone();
@@ -565,6 +568,7 @@ public partial class MainViewModel
         }
         finally
         {
+            if (activity != null) UiDispatcher.BeginInvoke(activity.Dispose);
             if (acquired) _hotFolderIngestGate.Release();
             if (!committed && preparedAssetId != null)
             {

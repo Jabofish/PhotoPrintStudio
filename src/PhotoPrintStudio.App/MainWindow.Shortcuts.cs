@@ -16,6 +16,7 @@ public partial class MainWindow
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_vm.IsStartupWorkspaceBusy) return;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         e.Handled = HandleShortcut(key, Keyboard.Modifiers, e.IsRepeat, Keyboard.FocusedElement as DependencyObject);
     }
@@ -98,6 +99,37 @@ public partial class MainWindow
             }
 
             if (canvasFocused)
+            {
+                if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop && _vm.HasSelectedAsset)
+                {
+                    if (key is Key.Left or Key.Right or Key.Up or Key.Down)
+                    {
+                        NudgeSingleCropPan(key, step: 0.02);
+                        return true;
+                    }
+                    switch (key)
+                    {
+                        case Key.Enter:
+                            return RunOnce(() =>
+                            {
+                                _vm.SetViewModeCommand.Execute(CanvasViewMode.SheetOverview);
+                                ViewportHost.Focus();
+                            }, isRepeat);
+                        case Key.F:
+                            return ExecuteShortcut(_vm.ApplyCropPresetFitCommand, isRepeat);
+                        case Key.C:
+                            return ExecuteShortcut(_vm.ApplyCropPresetFillCommand, isRepeat);
+                        case Key.D0 or Key.NumPad0:
+                            return ExecuteShortcut(_vm.CenterCropPanCommand, isRepeat);
+                        case Key.OemPlus or Key.Add:
+                            return ExecuteShortcut(_vm.StepPhotoZoomInCommand);
+                        case Key.OemMinus or Key.Subtract:
+                            return ExecuteShortcut(_vm.StepPhotoZoomOutCommand);
+                        case Key.O:
+                            return ExecuteShortcut(_vm.CycleCropGridModeCommand, isRepeat);
+                    }
+                }
+
                 return key switch
                 {
                     Key.Left or Key.Up => ExecuteShortcut(_vm.PrevSheetCommand),
@@ -113,6 +145,7 @@ public partial class MainWindow
                     Key.Space => RunOnce(() => _vm.IsHoldingCompare = true, isRepeat),
                     _ => false
                 };
+            }
             return false;
         }
 
@@ -132,8 +165,23 @@ public partial class MainWindow
                 }
             }, isRepeat);
 
-        if (modifiers == ModifierKeys.Shift && key == Key.T && canvasFocused && _vm.HasSelectedAsset)
-            return ExecuteShortcut(_vm.ToggleTwoPointStraightenCommand, isRepeat);
+        if (modifiers == ModifierKeys.Shift && canvasFocused && _vm.HasSelectedAsset)
+        {
+            if (key == Key.T)
+                return ExecuteShortcut(_vm.ToggleTwoPointStraightenCommand, isRepeat);
+            if (_vm.ViewMode == CanvasViewMode.SingleRetouchCrop)
+            {
+                if (key == Key.OemPlus)
+                    return ExecuteShortcut(_vm.StepPhotoZoomInCommand);
+                if (key is Key.Left or Key.Right or Key.Up or Key.Down)
+                {
+                    NudgeSingleCropPan(key, step: 0.10);
+                    return true;
+                }
+                if (key == Key.R)
+                    return ExecuteShortcut(_vm.ResetCropGeometryCommand, isRepeat);
+            }
+        }
 
         if (modifiers == ControlShift)
             return key switch

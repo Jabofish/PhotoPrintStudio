@@ -68,8 +68,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly Dictionary<string, HistogramData> _latestHistograms = new();
     private readonly ConcurrentDictionary<string, (PortraitDiagnosticKey Key, PortraitQualityDiagnostics? Value)> _portraitDiagnosticsCache = new();
     private Dictionary<string, PortraitQualityDiagnostics> _latestPortraitDiagnostics = new();
-    private readonly DispatcherTimer? _autoRecoveryTimer;
-    private readonly DispatcherTimer? _toastTimer;
+    private DispatcherTimer? _autoRecoveryTimer;
+    private DispatcherTimer? _toastTimer;
+    private readonly string _preferredStartupMattingModel;
+    private readonly AppPortableConfig _startupConfig;
     private readonly CancellationTokenSource _disposeCts = new();
     private int _autoRecoveryInFlight;
     private readonly object _autoRecoveryGate = new();
@@ -123,15 +125,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _hasPlacedPhotosOnActiveSheet;
     [ObservableProperty] private bool _hasPreflightIssues;
     [ObservableProperty] private string _activeToolBannerText = "";
-    [ObservableProperty] private bool _hasActiveToolBanner;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGenericToolBanner))]
+    private bool _hasActiveToolBanner;
     [ObservableProperty] private string _toastMessage = "";
     [ObservableProperty] private bool _isToastVisible;
 
     // === 画布预览与交互状态 ===
     [ObservableProperty] private WriteableBitmap? _canvasPreviewBitmap;
     [ObservableProperty] private double _canvasZoom = 1.0;
-    [ObservableProperty] private CanvasViewMode _viewMode = CanvasViewMode.SheetOverview;
-    [ObservableProperty] private bool _isHoldingCompare;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSingleCropToolbarVisible))]
+    [NotifyPropertyChangedFor(nameof(ShowGenericToolBanner))]
+    private CanvasViewMode _viewMode = CanvasViewMode.SheetOverview;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSingleCropToolbarVisible))]
+    [NotifyPropertyChangedFor(nameof(ShowGenericToolBanner))]
+    private bool _isHoldingCompare;
     [ObservableProperty] private double _splitCompareRatio = 0.5;
     [ObservableProperty] private bool _showRulers = true;
     [ObservableProperty] private bool _showSafeMarginOverlay = true;
@@ -139,7 +149,26 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _showIdGuidelines = true;
     [ObservableProperty] private bool _showFaceLandmarksOverlay;
     [ObservableProperty] private bool _showClippingOverlay = false;
-    [ObservableProperty] private bool _isTwoPointStraightenActive = false;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsSingleCropToolbarVisible))]
+    [NotifyPropertyChangedFor(nameof(ShowGenericToolBanner))]
+    private bool _isTwoPointStraightenActive = false;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SingleCropGridModeLabel))]
+    private CropGridMode _singleCropGridMode = CropGridMode.RuleOfThirds;
+    [ObservableProperty] private bool _showCropOverflowPreview = true;
+    [ObservableProperty] private SingleCropFrameLayout _activeSingleCropLayout = new(0, 0, 1, 1, 100, 140, 0);
+
+    public bool IsSingleCropToolbarVisible =>
+        ViewMode == CanvasViewMode.SingleRetouchCrop && !IsHoldingCompare && !IsTwoPointStraightenActive;
+    public bool ShowGenericToolBanner => HasActiveToolBanner && !IsSingleCropToolbarVisible;
+    public string SingleCropGridModeLabel => SingleCropGridMode switch
+    {
+        CropGridMode.RuleOfThirds => "三分线",
+        CropGridMode.CenterCross => "中心十字",
+        CropGridMode.Diagonals => "对角网格",
+        _ => "无网格"
+    };
 
     // === 素材池与多页队列 ===
     public ObservableCollection<AssetItemViewModel> Assets { get; } = [];
@@ -311,6 +340,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private bool _suppressAiModelSwitch;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSelectAiModel))]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
     [NotifyCanExecuteChangedFor(nameof(RefreshAiModelsCommand))]
     private bool _isAiModelLoading;
     [ObservableProperty]
@@ -330,7 +360,26 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public bool CanPasteColorToSelected => HasCopiedColorEdit && HasSelectedAsset;
     public bool CanPasteColorToAll => HasCopiedColorEdit && Assets.Count > 0;
-    internal bool IsStartupCancelled { get; }
+    internal bool IsStartupCancelled { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStartupWorkspaceBusy))]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private string _startupWorkspaceStatus = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private bool _isPreparingStartupPreview;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private bool _isFindingPrinters;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActiveTaskText))]
+    private bool _isReadingPrinterSettings;
+
+    public bool IsStartupWorkspaceBusy => StartupWorkspaceStatus.Length != 0;
 
     static MainViewModel() => ExifAndColorHelper.TiffDecoder = SkiaWpfInterop.DecodeTiff;
 
@@ -341,7 +390,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         IPrintService? printService = null,
         IDialogService? dialogs = null,
         IUiDispatcher? uiDispatcher = null,
-        bool loadBackgroundServices = true)
+        bool loadBackgroundServices = true,
+        bool deferStartup = false)
     {
         Paths = paths ?? new PortablePaths();
         Logger = new AppLogger(Paths);
@@ -350,14 +400,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         MattingService = new PortraitMattingService(Paths, Logger, autoLoad: false);
         FaceService = new FaceDetectionService(Paths, Logger, autoLoad: false);
         RelightingService = new PortraitRelightingService(Paths, Logger, autoLoad: false);
-        RefreshFormalSuitOptions();
         PrintService = printService ?? new WindowsPrintService();
         Dialogs = dialogs ?? new WpfDialogService();
         UiDispatcher = uiDispatcher ?? new WpfUiDispatcher();
 
         PortablePathDisplay = Paths.DataDirectory;
 
-        var cfg = DataStore.LoadConfig();
+        var cfg = _startupConfig = DataStore.LoadConfig();
+        _preferredStartupMattingModel = string.IsNullOrWhiteSpace(cfg.PreferredMattingModel)
+            ? PortraitMattingService.PasPhotoMattingModelFile : cfg.PreferredMattingModel;
         _lastPrintedPrinterName = cfg.LastPrinterName;
         _defaultPrinterName = cfg.DefaultPrinterName;
         _useLastPrintedPrinter = cfg.UseLastPrintedPrinter;
@@ -380,6 +431,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ShowIdGuidelines = cfg.ShowIdGuidelines;
         ShowFaceLandmarksOverlay = cfg.ShowFaceLandmarksOverlay;
         ShowClippingOverlay = cfg.ShowClippingOverlay;
+        _singleCropGridMode = cfg.SingleCropGridMode;
+        _showCropOverflowPreview = cfg.ShowCropOverflowPreview;
         EnableSoftProofing = cfg.EnableSoftProofing;
         SoftProofIntent = cfg.SoftProofIntent;
         SoftProofSimulatePaperWhite = cfg.SoftProofSimulatePaperWhite;
@@ -388,8 +441,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (!File.Exists(Paths.ConfigFilePath))
             DataStore.SaveConfig(cfg);
-
-        Logger.Info("光影印坊 Portable 启动完成");
 
         Assets.CollectionChanged += (_, _) => OnPropertyChanged(nameof(CanPasteColorToAll));
         Sheets.CollectionChanged += (_, _) =>
@@ -400,41 +451,89 @@ public partial class MainViewModel : ObservableObject, IDisposable
             NotifyPolaroidSyncFlags();
         };
 
+        AiMattingStatusText = "正在后台初始化 AI 抠图引擎...";
+        FaceDetectionStatusText = "正在后台加载人脸关键点模型...";
+
+        if (deferStartup)
+        {
+            StartupWorkspaceStatus = "正在载入工作区设置…";
+            return;
+        }
+
+        ApplyStartupResources(ReadStartupResources());
+        IsStartupCancelled = checkRecovery && !ChooseStartupWorkspaceAsync(inBackground: false).GetAwaiter().GetResult();
+        if (!IsStartupCancelled) CompleteStartup(loadBackgroundServices);
+    }
+
+    internal async Task<bool> InitializeWorkspaceAsync(bool checkRecovery)
+    {
+        var token = _disposeCts.Token;
+        StartupResources resources;
+        try { resources = await Task.Run(ReadStartupResources, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
+        if (token.IsCancellationRequested) return false;
+        ApplyStartupResources(resources);
+        StartupWorkspaceStatus = checkRecovery ? "正在读取上次的工作…" : "正在打开工作区…";
+        IsStartupCancelled = checkRecovery && !await ChooseStartupWorkspaceAsync(inBackground: true);
+        if (IsStartupCancelled || token.IsCancellationRequested) return false;
+
+        IsPreparingStartupPreview = CanvasPreviewBitmap == null;
+        CompleteStartup(loadBackgroundServices: true);
+        StartupWorkspaceStatus = "";
+        if (IsPreparingStartupPreview) ScheduleRender();
+        return true;
+    }
+
+    private sealed record StartupResources(List<LayoutTemplateDefinition> Templates, List<ColorPresetItem> Presets,
+        IReadOnlyList<string> IccFiles, IReadOnlyList<FormalSuitPresetOption> Suits, string IccPath);
+
+    private StartupResources ReadStartupResources() => new(
+        [.. LayoutEngine.BuiltInTemplates, .. DataStore.LoadCustomTemplates()],
+        DataStore.LoadAllPresets(), DataStore.ListIccProfiles(),
+        FormalSuitRenderer.DiscoverAllPresets(Paths.SuitsDirectory),
+        File.Exists(_startupConfig.SoftProofIccFile) ? _startupConfig.SoftProofIccFile : "");
+
+    private void ApplyStartupResources(StartupResources resources)
+    {
         _suppressLayoutRebuild = true;
         try
         {
-            ReloadCustomPhysicalSpecs(cfg);
-            _allTemplates = [.. LayoutEngine.BuiltInTemplates, .. DataStore.LoadCustomTemplates()];
-            ReloadPresets();
+            ReloadCustomPhysicalSpecs(_startupConfig);
+            _allTemplates = resources.Templates;
+            foreach (var preset in resources.Presets) Presets.Add(preset);
             if (Presets.Count > 0) SelectedPreset = Presets[0];
-            ReloadIccProfiles(cfg.SoftProofIccFile);
-            InitializeHotFolderService(cfg.HotFolderWatch);
+            foreach (string file in resources.IccFiles) AvailableIccFiles.Add(file);
+            SelectedIccPath = resources.IccPath;
+            foreach (var suit in resources.Suits) AvailableFormalSuitOptions.Add(suit);
+            OnPropertyChanged(nameof(SelectedFormalSuitOption));
+            InitializeHotFolderService(_startupConfig.HotFolderWatch);
         }
         finally
         {
             _suppressLayoutRebuild = false;
         }
+    }
 
-        AiMattingStatusText = "正在后台初始化 AI 抠图引擎...";
-        FaceDetectionStatusText = "正在后台加载人脸关键点模型...";
-
-        // 初始默认页：6寸 8张一寸证件照（仅执行一次初始排版构建）
-        FilterTemplatesByScenario(LayoutScenario.IdPhoto, selectDefault: true);
-        _savedWorkspace = WorkspaceContent();
+    private void CompleteStartup(bool loadBackgroundServices)
+    {
+        if (ActiveSheet == null)
+        {
+            FilterTemplatesByScenario(LayoutScenario.IdPhoto, selectDefault: true);
+            _savedWorkspace = WorkspaceContent();
+        }
 
         if (loadBackgroundServices)
         {
             IsAiModelLoading = true;
-            _startupInitTask = InitializeBackgroundServicesAsync(
-                string.IsNullOrWhiteSpace(cfg.PreferredMattingModel) ? PortraitMattingService.PasPhotoMattingModelFile : cfg.PreferredMattingModel,
-                _disposeCts.Token);
+            IsFindingPrinters = true;
+            _startupInitTask = Task.WhenAll(InitializeStartupModelsAsync(_disposeCts.Token),
+                FindPrintersAsync(_disposeCts.Token));
         }
 
         UpdateActiveTargetContext();
         UpdateToolBanner();
 
-        IsStartupCancelled = checkRecovery && !ChooseStartupWorkspace();
-        if (!IsStartupCancelled && Application.Current != null)
+        if (Application.Current != null)
         {
             _autoRecoveryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(_autoRecoverySeconds) };
             _autoRecoveryTimer.Tick += (_, _) => SaveAutoRecoverySnapshot();
@@ -447,6 +546,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 IsToastVisible = false;
             };
         }
+
+        Logger.Info("光影印坊 Portable 工作区已打开");
     }
 
     public void ShowToast(string message)
@@ -546,21 +647,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task InitializeBackgroundServicesAsync(string? preferredMattingModel, CancellationToken token)
+    private async Task InitializeStartupModelsAsync(CancellationToken token)
     {
-        void FinishStartupModels()
-        {
-            if (token.IsCancellationRequested) return;
-            ApplyAiModelStatusesToUi();
-            IsAiModelLoading = false;
-            if (Assets.Count > 0) ScheduleRender();
-        }
-
         try
         {
-            IReadOnlyList<string> printers = [];
-            string? windowsDefault = null;
-
             await Task.Run(() =>
             {
                 if (token.IsCancellationRequested) return;
@@ -568,7 +658,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     () =>
                     {
                         if (!token.IsCancellationRequested)
-                            MattingService.RefreshAvailableModels(preferredMattingModel);
+                            MattingService.RefreshAvailableModels(_preferredStartupMattingModel);
                     },
                     () =>
                     {
@@ -579,49 +669,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     {
                         if (!token.IsCancellationRequested)
                             RelightingService.RefreshAvailableModels();
-                    },
-                    () =>
-                    {
-                        if (token.IsCancellationRequested) return;
-                        printers = PrintService.GetInstalledPrinters();
-                        if (printers.Count > 0) windowsDefault = PrintService.GetDefaultPrinterName();
                     });
-            }, token);
-
-            if (token.IsCancellationRequested) return;
-
-            var dispatcher = Application.Current?.Dispatcher;
-            void ApplyStartupResults()
+            }, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            Logger.Error("初始化离线模型失败", ex);
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested) UiDispatcher.BeginInvoke(() =>
             {
                 if (token.IsCancellationRequested) return;
+                ApplyAiModelStatusesToUi();
+                IsAiModelLoading = false;
+                if (Assets.Count > 0) ScheduleRender();
+            });
+        }
+    }
 
+    private async Task FindPrintersAsync(CancellationToken token)
+    {
+        IReadOnlyList<string> printers = [];
+        string? windowsDefault = null;
+        try
+        {
+            await Task.Run(() =>
+            {
+                printers = PrintService.GetInstalledPrinters();
+                if (printers.Count > 0) windowsDefault = PrintService.GetDefaultPrinterName();
+            }, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            Logger.Error("查找打印机失败", ex);
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested) UiDispatcher.BeginInvoke(() =>
+            {
+                if (token.IsCancellationRequested) return;
                 _allPrinterNames = printers;
                 _windowsDefaultPrinterName = windowsDefault;
                 ApplyPrinterChoices(SelectedPrinterName);
-
-                FinishStartupModels();
-            }
-
-            if (dispatcher != null && !dispatcher.CheckAccess())
-                _ = dispatcher.BeginInvoke(ApplyStartupResults);
-            else
-                ApplyStartupResults();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            Logger.Error("后台初始化打印与 AI 模型服务异常", ex);
-            UiDispatcher.BeginInvoke(FinishStartupModels);
+                IsFindingPrinters = false;
+            });
         }
     }
 
     private bool _suppressPrinterInspectOnSelect;
 
-    public void RefreshPrinters(string? preferredPrinter = null)
+    public Task RefreshPrintersAsync()
     {
-        _allPrinterNames = PrintService.GetInstalledPrinters();
-        _windowsDefaultPrinterName = _allPrinterNames.Count > 0 ? PrintService.GetDefaultPrinterName() : null;
-        ApplyPrinterChoices(preferredPrinter);
+        if (IsFindingPrinters) return Task.CompletedTask;
+        IsFindingPrinters = true;
+        return FindPrintersAsync(_disposeCts.Token);
     }
 
     partial void OnShowVirtualPrintersChanged(bool value) => ApplyPrinterChoices(SelectedPrinterName);
@@ -702,6 +806,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         var token = _disposeCts.Token;
         long version = Interlocked.Increment(ref _printerCalibrationVersion);
+        IsReadingPrinterSettings = true;
         _ = Task.Run(() =>
         {
             try
@@ -733,6 +838,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             catch (Exception ex)
             {
                 Logger.Error($"读取打印机配置失败: {value}", ex);
+            }
+            finally
+            {
+                if (!token.IsCancellationRequested) UiDispatcher.BeginInvoke(() =>
+                {
+                    if (version == Interlocked.Read(ref _printerCalibrationVersion))
+                        IsReadingPrinterSettings = false;
+                });
             }
         }, token);
     }
@@ -931,6 +1044,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadSamplePhotosAsync()
     {
+        using var activity = BeginActivity("正在准备示例照片…");
         var paths = await Task.Run(() => SampleStudioGenerator.EnsureSampleImages(Paths));
         await ImportFilesAsync(paths);
         StatusText = "已加载 3 张内置高分辨率测试样片（含证件照白墙样片与拍立得风景样片）";
@@ -944,19 +1058,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ImportFilesAsync(filePaths).GetAwaiter().GetResult();
     }
 
-    public async Task ImportFilesAsync(IEnumerable<string> filePaths,
-        Func<int, ImportArrangement?>? chooseArrangement = null, LayoutSlot? dropTarget = null)
+    private (List<string> Targets, int Skipped) FindImportTargets(IReadOnlyList<string> requested, CancellationToken token)
     {
-        int workspaceRevision = _workspaceRevision;
         var validExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".tif" };
 
         var targets = new List<string>();
         int skippedNonImages = 0;
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var requested = filePaths.ToList();
         foreach (var entry in requested)
         {
+            token.ThrowIfCancellationRequested();
             if (Directory.Exists(entry))
             {
                 try
@@ -984,21 +1096,38 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 skippedNonImages++;
             }
         }
+        return (targets, skippedNonImages);
+    }
+
+    public async Task ImportFilesAsync(IEnumerable<string> filePaths,
+        Func<int, ImportArrangement?>? chooseArrangement = null, LayoutSlot? dropTarget = null)
+    {
+        int workspaceRevision = _workspaceRevision;
+        var token = _disposeCts.Token;
+        using var activity = BeginActivity("正在查找可导入的照片…");
+        var requested = filePaths.ToList();
+        List<string> targets;
+        int skippedNonImages;
+        try
+        {
+            (targets, skippedNonImages) = await Task.Run(() => FindImportTargets(requested, token), token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        if (token.IsCancellationRequested || workspaceRevision != _workspaceRevision) return;
         if (targets.Count == 0)
         {
             ShowToast("没有找到可导入的照片。");
             return;
         }
 
-        StatusText = targets.Count > 1
-            ? $"正在导入 {targets.Count} 张照片..."
-            : "正在导入照片...";
+        activity.Report($"正在读取 {targets.Count} 张照片…");
 
-        var token = _disposeCts.Token;
         var decoded = new (PhotoAsset? Asset, System.Windows.Media.Imaging.BitmapSource? Thumb)[targets.Count];
 
         try
         {
+            using var reading = BeginActivity($"正在读取照片（0/{targets.Count} 张）…");
+            int completed = 0;
             await Task.Run(() =>
             {
                 var opts = new ParallelOptions
@@ -1020,6 +1149,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     {
                         Logger.Error($"导入照片失败: {file}", ex);
                     }
+                    reading.ReportCompleted("正在读取照片", Interlocked.Increment(ref completed), targets.Count);
                 });
             }, token);
         }
@@ -1045,6 +1175,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (chooseArrangement != null) activity.Report("等待选择导入方式…");
         var arrangement = workspaceRevision != _workspaceRevision ? null :
             chooseArrangement != null ? chooseArrangement(added.Count) :
             new ImportArrangement(ActiveSheet?.Slots.All(s => string.IsNullOrEmpty(s.PhotoAssetId)) == true
@@ -1078,7 +1209,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             using var framing = CancellationTokenSource.CreateLinkedTokenSource(token);
             _batchFramingCancellation = framing;
             NotifyAutoFrameActionChanged();
-            StatusText = $"正在为 {added.Count} 张照片智能构图…";
+            using var batchActivity = BeginActivity($"正在智能构图（0/{added.Count} 张）…");
             try
             {
                 framingFailures = await Task.Run(() =>
@@ -1105,6 +1236,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                             failures++;
                             Logger.Error($"无法为 {added[i].Asset.DisplayName} 智能构图", ex);
                         }
+                        batchActivity.ReportCompleted("正在智能构图", i + 1, added.Count);
                     }
                     return failures;
                 }, framing.Token);
@@ -1137,6 +1269,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        activity.Report("正在将照片加入工程…");
         PushUndoSnapshot();
         foreach (var item in added) Assets.Add(item);
         int pages = 0;
@@ -1218,7 +1351,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         using var framing = CancellationTokenSource.CreateLinkedTokenSource(token);
         _batchFramingCancellation = framing;
         NotifyAutoFrameActionChanged();
-        StatusText = $"正在为所选 {photos.Count} 张照片智能构图…";
+        using var activity = BeginActivity($"正在智能构图（0/{photos.Count} 张）…");
         int framingFailures = 0;
         try
         {
@@ -1246,6 +1379,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         failures++;
                         Logger.Error($"无法为 {asset.DisplayName} 智能构图", ex);
                     }
+                    activity.ReportCompleted("正在智能构图", i + 1, snapshots.Count);
                 }
                 return failures;
             }, framing.Token);
@@ -1435,7 +1569,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                                rotated;
                 double srcW = swapped ? assetVm.Asset.PixelHeight : assetVm.Asset.PixelWidth;
                 double srcH = swapped ? assetVm.Asset.PixelWidth : assetVm.Asset.PixelHeight;
-                double zoom = Math.Clamp(assetVm.Asset.EditState.Zoom * SelectedSlot.SlotZoom, 0.5, 8.0);
+                double zoom = CropGeometryHelper.ClampEffectiveZoom(assetVm.Asset.EditState.Zoom * SelectedSlot.SlotZoom);
                 double dpiW = (srcW / zoom) / (targetW / UnitConverter.MmPerInch);
                 double dpiH = (srcH / zoom) / (targetH / UnitConverter.MmPerInch);
                 double effDpi = (SelectedSlot.EffectiveFitMode ?? assetVm.Asset.EditState.FitMode) == FitMode.Cover
@@ -1998,6 +2132,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ShowIdGuidelines = ShowIdGuidelines,
             ShowFaceLandmarksOverlay = ShowFaceLandmarksOverlay,
             ShowClippingOverlay = ShowClippingOverlay,
+            SingleCropGridMode = SingleCropGridMode,
+            ShowCropOverflowPreview = ShowCropOverflowPreview,
             PreferredMattingModel = MattingService.ActiveModelName ?? SelectedAiModelName ?? "",
             HotFolderWatch = _hotFolderSettings.Clone(),
             CustomPaperSizes = [.. _customPaperSizes],
@@ -2061,15 +2197,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
-    private bool ChooseStartupWorkspace()
+    private async Task<bool> ChooseStartupWorkspaceAsync(bool inBackground)
     {
-        try
+        var token = _disposeCts.Token;
+        (PrintProject? Project, bool IsRecovery) ReadWorkspace()
         {
             var recovery = DataStore.TryLoadAutoRecovery();
-            var project = recovery ?? DataStore.LoadTemporaryWorkspace();
+            return (recovery ?? DataStore.LoadTemporaryWorkspace(), recovery != null);
+        }
+
+        try
+        {
+            var (project, isRecovery) = inBackground ? await Task.Run(ReadWorkspace, token) : ReadWorkspace();
+            token.ThrowIfCancellationRequested();
             if (project == null) return true;
 
-            string source = recovery != null ? "自动恢复快照" : "临时工程";
+            if (inBackground) StartupWorkspaceStatus = "等待选择如何开始…";
+            string source = isRecovery ? "自动恢复快照" : "临时工程";
             var choice = Dialogs.ChooseWorkspaceRestore(
                 $"找到上次的{source}，共 {project.Assets.Count} 张照片、{project.Sheets.Count} 页排版。");
             if (choice == DialogChoice.Cancel) return false;
@@ -2080,15 +2224,27 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 return true;
             }
 
-            bool missing = project.Assets.Any(a => !File.Exists(a.FilePath));
-            if (missing && !RelinkMissingPhotos(project)) return false;
-            LoadProjectIntoWorkspace(project);
-            if (recovery != null)
+            if (inBackground) StartupWorkspaceStatus = "正在恢复上次的工作…";
+            List<PhotoAsset> FindMissingPhotos() => project.Assets.Where(a => !File.Exists(a.FilePath)).ToList();
+            var missing = inBackground ? await Task.Run(FindMissingPhotos, token) : FindMissingPhotos();
+            token.ThrowIfCancellationRequested();
+            if (missing.Count > 0 && !RelinkMissingPhotos(missing)) return false;
+            LoadProjectIntoWorkspace(project, project.Assets);
+            if (isRecovery && inBackground)
+            {
+                var snapshot = CaptureProject(detached: true);
+                await Task.Run(() => SaveTemporaryWorkspace(snapshot), token);
+                token.ThrowIfCancellationRequested();
+                _savedWorkspace = WorkspaceContent();
+                ClearAutoRecovery();
+            }
+            else if (isRecovery)
                 TrySaveCurrentWorkspace();
-            else if (!missing)
+            else if (missing.Count == 0)
                 _savedWorkspace = WorkspaceContent();
             StatusText = $"已恢复上次的{source}";
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
         catch (Exception ex)
         {
             Logger.Error("处理启动暂存工程失败", ex);
@@ -2097,17 +2253,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return true;
     }
 
-    public void LoadProjectIntoWorkspace(PrintProject project)
+    public void LoadProjectIntoWorkspace(PrintProject project) => LoadProjectIntoWorkspace(project, availableAssets: null);
+
+    private void LoadProjectIntoWorkspace(PrintProject project, IEnumerable<PhotoAsset>? availableAssets)
     {
         _workspaceRevision++;
         _autoFrameCancellation?.Cancel();
         _batchFramingCancellation?.Cancel();
         if (IsHotFolderWatching) StopHotFolderWatch();
         _workspaceThumbnailCts?.Cancel();
-        var loadedAssets = project.Assets.Where(a => File.Exists(a.FilePath))
+        var loadedAssets = (availableAssets ?? project.Assets.Where(a => File.Exists(a.FilePath)))
             .Select(a => new AssetItemViewModel(a, null)).ToList();
 
+        ChangeRenderContext();
         _renderCts?.Cancel();
+        CanvasPreviewBitmap = null;
         _undoStack.Clear();
         _pendingUndoSnapshot = null;
         _appliedAutoFrames.Clear();
@@ -2143,14 +2303,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task LoadWorkspaceThumbnailsAsync(List<AssetItemViewModel> assets)
     {
+        using var activity = BeginActivity($"正在准备缩略图（0/{assets.Count} 张）…");
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
         _workspaceThumbnailCts = cancellation;
         var token = cancellation.Token;
         try
         {
-            foreach (var item in assets)
+            for (int i = 0; i < assets.Count; i++)
             {
                 if (token.IsCancellationRequested) break;
+                var item = assets[i];
                 BitmapSource thumbnail;
                 try
                 {
@@ -2165,6 +2327,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     Logger.Error($"生成照片缩略图失败: {item.Asset.FilePath}", ex);
                     continue;
                 }
+                activity.ReportCompleted("正在准备缩略图", i + 1, assets.Count);
                 if (!token.IsCancellationRequested && Assets.Contains(item))
                 {
                     UiDispatcher.BeginInvoke(() =>
@@ -2187,6 +2350,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ChangeRenderContext(closing: true);
         _autoRecoveryTimer?.Stop();
         _toastTimer?.Stop();
+        _previewProgressTimer?.Stop();
         _workspaceThumbnailCts?.Cancel();
         _hqSettleCts?.Cancel();
         _hqSettleCts?.Dispose();

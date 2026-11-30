@@ -1,4 +1,4 @@
-param([string]$Version = '1.0.1', [switch]$SkipTests)
+param([string]$Version = '1.0.2', [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a version such as 1.0.0.' }
 $repo = Split-Path -Parent $PSScriptRoot

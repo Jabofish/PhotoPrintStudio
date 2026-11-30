@@ -57,6 +57,11 @@ public sealed class WpfDialogService : IDialogService
     public DialogChoice ChooseWorkspaceRestore(string message)
     {
         var dialog = new WorkspaceRestoreDialog(message);
+        if (Application.Current?.MainWindow is { IsVisible: true } owner)
+        {
+            dialog.Owner = owner;
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        }
         return dialog.ShowDialog() == true ? DialogChoice.Yes :
             dialog.StartFresh ? DialogChoice.No : DialogChoice.Cancel;
     }

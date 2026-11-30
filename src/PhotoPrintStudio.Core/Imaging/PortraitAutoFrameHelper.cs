@@ -367,7 +367,7 @@ public static class PortraitAutoFrameHelper
         double baseScaleMm = effectiveFitMode == FitMode.Cover
             ? Math.Max(destWmm / effW, destHmm / effH)
             : Math.Min(destWmm / effW, destHmm / effH);
-        double mmPerPx = baseScaleMm * Math.Clamp(edit.Zoom * slotZoom, 0.5, 8.0);
+        double mmPerPx = baseScaleMm * CropGeometryHelper.ClampEffectiveZoom(edit.Zoom * slotZoom);
         double estHeadMm = estHeadQPx * mmPerPx;
 
         double eyeRatioFromTop = pEyeMid.Y / Math.Max(1.0, slotTrimHmm);
@@ -412,11 +412,11 @@ public static class PortraitAutoFrameHelper
             ? Math.Max(destRect.Width / effW, destRect.Height / effH)
             : Math.Min(destRect.Width / effW, destRect.Height / effH);
 
-        float zoom = (float)Math.Clamp(edit.Zoom * slotZoom, 0.5, 8.0);
+        float zoom = (float)CropGeometryHelper.ClampEffectiveZoom(edit.Zoom * slotZoom);
         float scale = baseScale * zoom;
 
-        float panX = (float)Math.Clamp(edit.PanX + slotPanX, -1.5, 1.5) * destRect.Width * 0.5f;
-        float panY = (float)Math.Clamp(edit.PanY + slotPanY, -1.5, 1.5) * destRect.Height * 0.5f;
+        float panX = (float)CropGeometryHelper.ClampEffectivePan(edit.PanX + slotPanX) * destRect.Width * 0.5f;
+        float panY = (float)CropGeometryHelper.ClampEffectivePan(edit.PanY + slotPanY) * destRect.Height * 0.5f;
 
         var q = ToQSpace(rawPt, rawW, rawH, edit.QuarterTurns, edit.RotationDegrees, edit.FlipHorizontal, edit.FlipVertical);
         return new SKPoint(
@@ -568,8 +568,8 @@ public static class PortraitAutoFrameHelper
         {
             double halfW = destWmm * 0.5;
             double halfH = destHmm * 0.5;
-            double offX = Math.Clamp(px, -1.5, 1.5) * halfW;
-            double offY = Math.Clamp(py, -1.5, 1.5) * halfH;
+            double offX = CropGeometryHelper.ClampEffectivePan(px) * halfW;
+            double offY = CropGeometryHelper.ClampEffectivePan(py) * halfH;
             double angleRad = (quarterTurns * 90.0 + rotDeg) * Math.PI / 180.0;
             float fx = flipH ? -1f : 1f;
             float fy = flipV ? -1f : 1f;

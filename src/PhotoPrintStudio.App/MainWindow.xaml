@@ -38,6 +38,7 @@
 
         <!-- ==================== 1. 顶栏：文件 / 场景 / 输出 ==================== -->
         <Border Grid.Row="0" Background="{DynamicResource BrushBgHeader}"
+                IsEnabled="{Binding IsStartupWorkspaceBusy, Converter={StaticResource InverseBool}}"
                 BorderBrush="{DynamicResource BrushBorderSubtle}" BorderThickness="0,0,0,1" Padding="12,0">
             <Grid>
                 <Grid.ColumnDefinitions>
@@ -156,7 +157,7 @@
         </Border>
 
         <!-- ==================== 2. 主体：左栏 / 画布 / 右栏 ==================== -->
-        <Grid Grid.Row="1">
+        <Grid Grid.Row="1" IsEnabled="{Binding IsStartupWorkspaceBusy, Converter={StaticResource InverseBool}}">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="284" MinWidth="240" MaxWidth="370" />
                 <ColumnDefinition Width="4" />
@@ -605,6 +606,9 @@
                                     <Button Style="{StaticResource IconButtonSmall}" ToolTip="水平镜像" AutomationProperties.Name="水平镜像" Command="{Binding ToggleFlipHorizontalCommand}">
                                         <Path Data="{StaticResource IconFlipH}" Style="{StaticResource VecIcon}" Width="13" Height="13" />
                                     </Button>
+                                    <Button Style="{StaticResource IconButtonSmall}" ToolTip="垂直翻转" AutomationProperties.Name="垂直翻转" Command="{Binding ToggleFlipVerticalCommand}">
+                                        <Path Data="{StaticResource IconFlipV}" Style="{StaticResource VecIcon}" Width="13" Height="13" />
+                                    </Button>
                                     <Button Style="{StaticResource IconButtonSmall}" ToolTip="清空当前格位（Delete）" AutomationProperties.Name="清空当前格位" Command="{Binding ClearSelectedSlotCommand}"
                                             Visibility="{Binding HasSelectedSlotPhoto, Converter={StaticResource BoolToVis}}">
                                         <Path Data="{StaticResource IconTrash}" Style="{StaticResource VecIcon}" Width="13" Height="13" />
@@ -614,9 +618,88 @@
                         </Grid>
                     </Border>
 
-                    <!-- 工具提示条（裁剪、对比、两点拉直时显示） -->
+                    <!-- 单图裁剪专属预设与快捷控制栏 -->
+                    <Border Background="{DynamicResource BrushBgPanel}" BorderBrush="{DynamicResource BrushAccent}" BorderThickness="0,0,0,1" Padding="10,4"
+                            Visibility="{Binding IsSingleCropToolbarVisible, Converter={StaticResource BoolToVis}}">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                <Button Content="重置" Style="{StaticResource MiniButton}" Margin="0,0,6,0"
+                                        Command="{Binding ResetCropGeometryCommand}" IsEnabled="{Binding HasCropGeometryEdits}"
+                                        ToolTip="重置构图、适配模式、缩放与旋转（Shift+R）" />
+                                <Button Content="完成" Style="{StaticResource PrimaryButton}" Padding="10,2" MinHeight="24"
+                                        Click="ViewModeSheet_Click" ToolTip="返回排版总览（Esc / Enter / 双击）" />
+                            </StackPanel>
+
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <!-- 构图预设组 -->
+                                <Border Style="{StaticResource SegmentHost}" Margin="0,1,4,1">
+                                    <StackPanel Orientation="Horizontal">
+                                        <ToggleButton Content="填满" Style="{StaticResource PillToggleButton}" Padding="8,2" MinHeight="22"
+                                                      IsChecked="{Binding IsCropFillPresetActive, Mode=OneWay}"
+                                                      Command="{Binding ApplyCropPresetFillCommand}"
+                                                      ToolTip="裁切填满格位，无留白（画布中按 C）" />
+                                        <ToggleButton Content="适应" Style="{StaticResource PillToggleButton}" Padding="8,2" MinHeight="22"
+                                                      IsChecked="{Binding IsCropFitPresetActive, Mode=OneWay}"
+                                                      Command="{Binding ApplyCropPresetFitCommand}"
+                                                      ToolTip="完整显示整张照片，适合在矩形格位放入方形或异比例照片（画布中按 F）" />
+                                        <ToggleButton Content="留白" Style="{StaticResource PillToggleButton}" Padding="8,2" MinHeight="22"
+                                                      IsChecked="{Binding IsCropFramedPresetActive, Mode=OneWay}"
+                                                      Command="{Binding ApplyCropPresetFramedCommand}"
+                                                      ToolTip="完整放入照片并保留四周均匀留白装裱 (88%)" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Button Content="适配方向" Style="{StaticResource GhostButton}" Padding="7,2" MinHeight="24" Margin="0,1,2,1"
+                                        Command="{Binding AutoOrientPhotoToSlotCommand}"
+                                        ToolTip="横竖方向与格位相反时，旋转 90° 并填满格位" />
+
+                                <Border Style="{StaticResource ToolbarDivider}" Margin="4,3" />
+
+                                <!-- 对齐与居中 -->
+                                <Button Content="居中" Style="{StaticResource GhostButton}" Padding="7,2" MinHeight="24" Margin="0,1,2,1"
+                                        Command="{Binding CenterCropPanCommand}"
+                                        ToolTip="将照片居中到格位中心（画布中按 0）" />
+                                <Button Content="对齐 ▾" Style="{StaticResource GhostButton}" Padding="7,2" MinHeight="24" Margin="0,1,2,1"
+                                        Click="CropAlignMenu_Click"
+                                        ToolTip="按九宫格快速贴齐格位边缘（左/中/右/上/下/四角）" />
+
+                                <Border Style="{StaticResource ToolbarDivider}" Margin="4,3" />
+
+                                <!-- 照片缩放（支持 20% ~ 500%） -->
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,1,2,1">
+                                    <Button Style="{StaticResource IconButtonSmall}" Command="{Binding StepPhotoZoomOutCommand}"
+                                            ToolTip="缩小照片（可缩至 20%，滚轮向下或按 -）" AutomationProperties.Name="缩小照片">
+                                        <Path Data="{StaticResource IconMinus}" Style="{StaticResource VecIcon}" Width="12" Height="12" />
+                                    </Button>
+                                    <Button Style="{StaticResource GhostButton}" Padding="6,2" MinHeight="24" MinWidth="54"
+                                            Click="CropZoomMenu_Click" ToolTip="选择常用缩放倍率（支持 20%~500% 自由缩放）">
+                                        <TextBlock Text="{Binding EditZoomPercentText}" FontSize="11.5" TextAlignment="Center"
+                                                   Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                    </Button>
+                                    <Button Style="{StaticResource IconButtonSmall}" Command="{Binding StepPhotoZoomInCommand}"
+                                            ToolTip="放大照片（最高 500%，滚轮向上或按 +）" AutomationProperties.Name="放大照片">
+                                        <Path Data="{StaticResource IconPlus}" Style="{StaticResource VecIcon}" Width="12" Height="12" />
+                                    </Button>
+                                </StackPanel>
+
+                                <Border Style="{StaticResource ToolbarDivider}" Margin="4,3" />
+
+                                <!-- 构图网格与框外预览 -->
+                                <Button Style="{StaticResource GhostButton}" Padding="7,2" MinHeight="24" Margin="0,1,2,1"
+                                        Click="CropGridMenu_Click" ToolTip="切换构图辅助网格（画布中按 O 循环切换）">
+                                    <TextBlock Text="{Binding SingleCropGridModeLabel, StringFormat='网格：{0}'}" FontSize="11.5"
+                                               Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                </Button>
+                                <ToggleButton Content="框外预览" Style="{StaticResource PillToggleButton}" Padding="7,2" MinHeight="24" Margin="2,1,0,1"
+                                              IsChecked="{Binding ShowCropOverflowPreview, Mode=TwoWay}"
+                                              ToolTip="显示裁切框外被裁掉的半透明画面余量；关闭后仅看成片区域" />
+                            </WrapPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- 工具提示条（对比、两点拉直时显示） -->
                     <Border Background="{DynamicResource BrushAccentSoft}" BorderBrush="{DynamicResource BrushAccent}" BorderThickness="0,0,0,1" Padding="12,3"
-                            Visibility="{Binding HasActiveToolBanner, Converter={StaticResource BoolToVis}}">
+                            Visibility="{Binding ShowGenericToolBanner, Converter={StaticResource BoolToVis}}">
                         <DockPanel>
                             <Button Content="返回排版总览" Style="{StaticResource MiniButton}" DockPanel.Dock="Right"
                                     Click="ViewModeSheet_Click" ToolTip="返回排版总览（Esc / G）"
@@ -664,12 +747,17 @@
                                   LostMouseCapture="CanvasScroller_LostMouseCapture"
                                   ScrollChanged="CanvasScroller_ScrollChanged">
                         <Grid HorizontalAlignment="Center" VerticalAlignment="Center" Margin="26">
-                            <Border x:Name="PaperShadowBorder" Background="White" CornerRadius="2"
-                                    UseLayoutRounding="True" SnapsToDevicePixels="True"
-                                    AllowDrop="True" DragOver="CanvasImage_DragOver" DragLeave="CanvasImage_DragLeave" Drop="CanvasImage_Drop">
+                            <Border Background="White" CornerRadius="2" IsHitTestVisible="False"
+                                    Width="{Binding Width, ElementName=PaperShadowBorder}"
+                                    Height="{Binding Height, ElementName=PaperShadowBorder}"
+                                    UseLayoutRounding="True" SnapsToDevicePixels="True">
                                 <Border.Effect>
                                     <DropShadowEffect Color="Black" BlurRadius="24" ShadowDepth="5" Opacity="0.38" />
                                 </Border.Effect>
+                            </Border>
+                            <Border x:Name="PaperShadowBorder" Background="White" CornerRadius="2"
+                                    UseLayoutRounding="True" SnapsToDevicePixels="True"
+                                    AllowDrop="True" DragOver="CanvasImage_DragOver" DragLeave="CanvasImage_DragLeave" Drop="CanvasImage_Drop">
                                 <Grid>
                                     <Image x:Name="CanvasPreviewImage"
                                            Source="{Binding CanvasPreviewBitmap}"
@@ -687,7 +775,7 @@
                                             <ContextMenu />
                                         </Image.ContextMenu>
                                     </Image>
-                                    <Canvas x:Name="OverlayMarksCanvas" IsHitTestVisible="False" />
+                                    <Canvas x:Name="OverlayMarksCanvas" IsHitTestVisible="False" ClipToBounds="True" />
                                 </Grid>
                             </Border>
 
@@ -1280,9 +1368,26 @@
                                         <Border Style="{StaticResource PanelCard}" IsEnabled="{Binding HasSelectedAsset}">
                                             <StackPanel>
                                                 <DockPanel Style="{StaticResource CardHeader}">
-                                                    <Button Content="重置" Style="{StaticResource MiniButton}" DockPanel.Dock="Right" Command="{Binding ResetCropGeometryCommand}" IsEnabled="{Binding HasCropGeometryEdits}" ToolTip="重置旋转、缩放与偏移" />
+                                                    <Button Content="重置" Style="{StaticResource MiniButton}" DockPanel.Dock="Right" Command="{Binding ResetCropGeometryCommand}" IsEnabled="{Binding HasCropGeometryEdits}" ToolTip="重置构图、适配模式、缩放与旋转" />
                                                     <TextBlock Text="裁剪与拉直" Style="{StaticResource CardTitle}" />
                                                 </DockPanel>
+                                                <TextBlock Text="构图预设" Style="{StaticResource GroupLabel}" Margin="0,0,0,4" />
+                                                <Border Style="{StaticResource SegmentHost}" Margin="0,0,0,8">
+                                                    <UniformGrid Rows="1" Columns="3">
+                                                        <ToggleButton Content="填满格位" Style="{StaticResource PillToggleButton}" Padding="4,3" MinHeight="24"
+                                                                      IsChecked="{Binding IsCropFillPresetActive, Mode=OneWay}"
+                                                                      Command="{Binding ApplyCropPresetFillCommand}"
+                                                                      ToolTip="裁切填满格位，无留白" />
+                                                        <ToggleButton Content="完整适应" Style="{StaticResource PillToggleButton}" Padding="4,3" MinHeight="24"
+                                                                      IsChecked="{Binding IsCropFitPresetActive, Mode=OneWay}"
+                                                                      Command="{Binding ApplyCropPresetFitCommand}"
+                                                                      ToolTip="整张照片完整放入格位，不裁切内容（如矩形格放方形图）" />
+                                                        <ToggleButton Content="留白装裱" Style="{StaticResource PillToggleButton}" Padding="4,3" MinHeight="24"
+                                                                      IsChecked="{Binding IsCropFramedPresetActive, Mode=OneWay}"
+                                                                      Command="{Binding ApplyCropPresetFramedCommand}"
+                                                                      ToolTip="完整显示并四周留出均匀相纸白边 (88%)" />
+                                                    </UniformGrid>
+                                                </Border>
                                                 <UniformGrid Rows="1" Margin="0,0,0,6">
                                                     <Button Style="{StaticResource ModernButton}" Margin="0,0,3,0" Command="{Binding RotateQuarterLeftCommand}" ToolTip="逆时针旋转 90°（Ctrl+[）" AutomationProperties.Name="逆时针旋转 90 度">
                                                         <Path Data="{StaticResource IconRotateLeft}" Style="{StaticResource VecIcon}" />
@@ -1297,15 +1402,32 @@
                                                         <Path Data="{StaticResource IconFlipV}" Style="{StaticResource VecIcon}" />
                                                     </Button>
                                                 </UniformGrid>
-                                                <Button Content="旋转照片以适配格位方向" Style="{StaticResource ModernButton}" Margin="0,0,0,8"
-                                                        Command="{Binding AutoOrientPhotoToSlotCommand}"
-                                                        ToolTip="横图放在竖格（或竖图放在横格）时，旋转 90° 并满幅适配" />
+                                                <UniformGrid Rows="1" Columns="2" Margin="0,0,0,8">
+                                                    <Button Content="适配格位方向" Style="{StaticResource ModernButton}" Margin="0,0,3,0"
+                                                            Command="{Binding AutoOrientPhotoToSlotCommand}"
+                                                            ToolTip="横图放在竖格（或竖图放在横格）时，旋转 90° 并满幅适配" />
+                                                    <ToggleButton Content="两点水平拉直" Style="{StaticResource PillToggleButton}" Margin="3,0,0,0" MinHeight="28"
+                                                                  IsChecked="{Binding IsTwoPointStraightenActive, Mode=OneWay}"
+                                                                  Command="{Binding ToggleTwoPointStraightenCommand}"
+                                                                  ToolTip="在画布上依次点击水平线两端自动摆正（Shift+T）" />
+                                                </UniformGrid>
                                                 <controls:StudioSliderRow Title="水平拉直 °" Minimum="-45" Maximum="45" Step="0.2" DefaultValue="0" ValueFormat="0.0" Value="{Binding EditRotationDegrees}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
-                                                <controls:StudioSliderRow Title="画面缩放" Minimum="1.0" Maximum="4.0" Step="0.05" DefaultValue="1.0" ValueFormat="0.00" Value="{Binding EditZoom}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
-                                                <controls:StudioSliderRow Title="水平偏移" Minimum="-1.0" Maximum="1.0" Step="0.02" DefaultValue="0" ValueFormat="0.00" Value="{Binding EditPanX}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
-                                                <controls:StudioSliderRow Title="垂直偏移" Minimum="-1.0" Maximum="1.0" Step="0.02" DefaultValue="0" ValueFormat="0.00" Value="{Binding EditPanY}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
-                                                <CheckBox Content="裁切填满格位" IsChecked="{Binding IsCoverFitMode}" Margin="0,6,0,2"
-                                                          ToolTip="取消时完整显示照片，并在格位内留白" />
+                                                <controls:StudioSliderRow Title="画面缩放" Minimum="0.20" Maximum="5.0" Step="0.02" DefaultValue="1.0" ValueFormat="0.00" Value="{Binding EditZoom}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
+                                                <controls:StudioSliderRow Title="水平偏移" Minimum="-2.5" Maximum="2.5" Step="0.02" DefaultValue="0" ValueFormat="0.00" Value="{Binding EditPanX}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
+                                                <controls:StudioSliderRow Title="垂直偏移" Minimum="-2.5" Maximum="2.5" Step="0.02" DefaultValue="0" ValueFormat="0.00" Value="{Binding EditPanY}" EditStarted="Slider_EditStarted" EditCompleted="Slider_EditCompleted" />
+                                                <TextBlock Text="快速对齐" Style="{StaticResource GroupLabel}" Margin="0,6,0,4" />
+                                                <UniformGrid Rows="1" Columns="5" Margin="0,0,0,4">
+                                                    <Button Content="左" Style="{StaticResource ModernButton}" Padding="0" MinHeight="24" Margin="0,0,2,0"
+                                                            Command="{Binding AlignCropPhotoCommand}" CommandParameter="Left" ToolTip="左侧贴齐格位左边" />
+                                                    <Button Content="中" Style="{StaticResource ModernButton}" Padding="0" MinHeight="24" Margin="2,0,2,0"
+                                                            Command="{Binding CenterCropPanCommand}" ToolTip="水平与垂直正中对齐" />
+                                                    <Button Content="右" Style="{StaticResource ModernButton}" Padding="0" MinHeight="24" Margin="2,0,2,0"
+                                                            Command="{Binding AlignCropPhotoCommand}" CommandParameter="Right" ToolTip="右侧贴齐格位右边" />
+                                                    <Button Content="上" Style="{StaticResource ModernButton}" Padding="0" MinHeight="24" Margin="2,0,2,0"
+                                                            Command="{Binding AlignCropPhotoCommand}" CommandParameter="Top" ToolTip="顶部贴齐格位上边" />
+                                                    <Button Content="下" Style="{StaticResource ModernButton}" Padding="0" MinHeight="24" Margin="2,0,0,0"
+                                                            Command="{Binding AlignCropPhotoCommand}" CommandParameter="Bottom" ToolTip="底部贴齐格位下边" />
+                                                </UniformGrid>
                                                 <TextBlock Text="{Binding EstimatedIdHeadInfo}" Height="16" FontSize="11"
                                                            Visibility="{Binding ActiveScenario, Converter={StaticResource EnumToVis}, ConverterParameter=IdPhoto}"
                                                            Foreground="{DynamicResource BrushStatusOk}" Margin="0,2,0,0"
@@ -1882,23 +2004,94 @@
         <!-- ==================== 3. 状态栏 ==================== -->
         <Border Grid.Row="2" Background="{DynamicResource BrushBgHeader}"
                 BorderBrush="{DynamicResource BrushBorderSubtle}" BorderThickness="0,1,0,0" Padding="12,0">
-            <DockPanel LastChildFill="True">
-                <Button DockPanel.Dock="Right" Style="{StaticResource MiniButton}" VerticalAlignment="Center" Margin="8,0,-6,0"
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="80" />
+                    <ColumnDefinition Width="54" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="TaskShortcutButton" Grid.Column="3" Style="{StaticResource MiniButton}" VerticalAlignment="Center" Margin="0,0,-6,0"
                         Click="ShortcutsHelp_Click" ToolTip="查看全部键盘快捷键（F1）" AutomationProperties.Name="键盘快捷键">
                     <TextBlock Text="F1 快捷键" Foreground="{DynamicResource BrushTextMuted}" FontSize="11" />
                 </Button>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0"
-                            Visibility="{Binding IsExportBusy, Converter={StaticResource BoolToVis}}">
-                    <ProgressBar Width="96" Height="5" Minimum="0" Maximum="100" Value="{Binding ExportProgressPercent}"
-                                 IsIndeterminate="{Binding IsExportIndeterminate}" VerticalAlignment="Center"
-                                 Foreground="{DynamicResource BrushAccent}" Background="{DynamicResource BrushBorderStrong}" BorderThickness="0" />
-                    <Button Content="取消" Style="{StaticResource MiniButton}" Margin="6,0,0,0" MinHeight="18" Padding="6,0"
-                            Command="{Binding CancelExportCommand}" />
-                </StackPanel>
-                <TextBlock VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                           Text="{Binding StatusText}" Foreground="{DynamicResource BrushTextSecondary}" FontSize="11"
-                           ToolTip="{Binding StatusText}" />
-            </DockPanel>
+                <Button Grid.Column="2" Content="取消" HorizontalAlignment="Center"
+                        MinHeight="18" Padding="6,0" VerticalAlignment="Center" Command="{Binding CancelExportCommand}">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource MiniButton}">
+                            <Style.Triggers>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </Trigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                </Button>
+                <ProgressBar x:Name="TaskProgressBar" Grid.Column="1" Width="72" Height="4"
+                             Value="{Binding ExportProgressPercent}" Background="{DynamicResource BrushBorderStrong}"
+                             AutomationProperties.Name="{Binding ActiveTaskText}" VerticalAlignment="Center" BorderThickness="0">
+                    <ProgressBar.Style>
+                        <Style TargetType="ProgressBar" BasedOn="{StaticResource {x:Type ProgressBar}}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsTaskProgressIndeterminate}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding ActiveTaskText}" Value="">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ProgressBar.Style>
+                </ProgressBar>
+                <Grid x:Name="TaskActivitySpinner" Grid.Column="1" Width="12" Height="12" Margin="0,0,4,0"
+                      HorizontalAlignment="Right" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" IsHitTestVisible="False">
+                    <Grid.RenderTransform>
+                        <RotateTransform />
+                    </Grid.RenderTransform>
+                    <Grid.Style>
+                        <Style TargetType="Grid">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ActiveTaskText}" Value="">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsTaskProgressIndeterminate}" Value="False">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                                <Trigger Property="IsVisible" Value="True">
+                                    <Trigger.EnterActions>
+                                        <BeginStoryboard x:Name="SpinTaskIndicator">
+                                            <Storyboard RepeatBehavior="Forever">
+                                                <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                 From="0" To="360" Duration="0:0:1.1" />
+                                            </Storyboard>
+                                        </BeginStoryboard>
+                                    </Trigger.EnterActions>
+                                    <Trigger.ExitActions>
+                                        <RemoveStoryboard BeginStoryboardName="SpinTaskIndicator" />
+                                    </Trigger.ExitActions>
+                                </Trigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
+                    <Ellipse Stroke="{DynamicResource BrushBorderStrong}" StrokeThickness="1.5" Margin="0.25" />
+                    <Path Data="M 6,1 A 5,5 0 0 1 11,6" Stroke="{DynamicResource BrushAccent}" StrokeThickness="1.5"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                </Grid>
+                <TextBlock x:Name="TaskStatusText" Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           Foreground="{DynamicResource BrushTextSecondary}" FontSize="11"
+                           AutomationProperties.LiveSetting="Polite" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Text" Value="{Binding ActiveTaskText}" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ActiveTaskText}" Value="">
+                                    <Setter Property="Text" Value="{Binding StatusText}" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+            </Grid>
         </Border>
     </Grid>
 </Window>

@@ -220,9 +220,9 @@ public sealed class PhotoEditState
     public int QuarterTurns { get; set; }            // 0..3 (x 90 deg)
     public bool FlipHorizontal { get; set; }
     public bool FlipVertical { get; set; }
-    public double Zoom { get; set; } = 1.0;          // 1.0 .. 5.0
-    public double PanX { get; set; }                 // -1.0 .. +1.0 (normalized offset)
-    public double PanY { get; set; }                 // -1.0 .. +1.0
+    public double Zoom { get; set; } = 1.0;          // 0.20 .. 5.0
+    public double PanX { get; set; }                 // -2.5 .. +2.5 (normalized offset)
+    public double PanY { get; set; }                 // -2.5 .. +2.5
     public FitMode FitMode { get; set; } = FitMode.Cover;
 
     // 光影与曝光

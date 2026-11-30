@@ -2,15 +2,15 @@
 
 Windows 离线照片排版、修图与打印工具。为日常照片、证件照和拍立得风格卡片选择实际尺寸的纸张，批量排版，检查后直接打印或导出 JPG、PNG、多页 PDF。
 
-[下载 Windows x64 便携版](https://github.com/Jabofish/PhotoPrintStudio/releases/latest)　|　[使用手册](docs/使用手册.md)　|　[1.0.1 更新内容](docs/releases/1.0.1.md)　|　[反馈问题](https://github.com/Jabofish/PhotoPrintStudio/issues/new/choose)
+[下载 Windows x64 便携版](https://github.com/Jabofish/PhotoPrintStudio/releases/latest)　|　[使用手册](docs/使用手册.md)　|　[1.0.2 更新内容](docs/releases/1.0.2.md)　|　[反馈问题](https://github.com/Jabofish/PhotoPrintStudio/issues/new/choose)
 
-![1.0.1 浅色工作区。左侧是版式和纸张，中央是六寸二合一画布，下方是照片和打印页面，右侧是打印与导出。](docs/images/daily-print-light.png)
+![浅色工作区。左侧是版式和纸张，中央是六寸二合一画布，下方是照片和打印页面，右侧是打印与导出。](docs/images/daily-print-light.png)
 
 ## 从导入到出片
 
 1. **选纸张和版式。** 顶栏切换「日常打印」「证件照」或「拍立得」。左侧选模板、纸张和裁切标记。
 2. **把照片排进页面。** 支持拖入照片或整个文件夹。按模板自动分页、智能构图，或只加入素材池。底栏「照片」用于找图、框选和批量放置，「页面」用于浏览、复制、排序和删除打印页。
-3. **在画布上微调。** 直接拖动照片调整取景，双击进入「单图裁剪」。右侧集中提供光影、曲线、HSL 分色、换底、卡片装饰与打印导出。
+3. **在画布上微调。** 直接拖动照片调整取景。双击进入「单图裁剪」，可选填满、适应和留白，拖动角点缩放并按裁切边对齐。右侧集中提供光影、曲线、HSL 分色、换底、卡片装饰与打印导出。
 4. **检查并输出。** 在预检中核对照片分辨率与版面尺寸，再选择打印当前页或全部页面。按 `F1` 查看按用途分组的快捷键。
 
 | 任务 | 适用功能 |
@@ -43,7 +43,9 @@ Windows 离线照片排版、修图与打印工具。为日常照片、证件照
 
 </details>
 
-以上界面使用 1.0.1 实际截取，照片均为软件生成的示例，可从「文件 → 载入示例照片」打开。
+界面截图中的照片均为软件生成的示例，可从「文件 → 载入示例照片」打开。
+
+恢复工程、加载模型、导入、保存、打印和导出时，可在左下角查看当前任务。批量导出按已完成页数报告进度。
 
 ## 下载安装与升级
 
@@ -54,13 +56,13 @@ Windows 离线照片排版、修图与打印工具。为日常照片、证件照
 发布的 ZIP 由 GitHub Actions 构建。下载后可核对同一版本提供的 SHA-256，亦可通过 GitHub CLI 验证构建来源。
 
 ```powershell
-Get-FileHash .\PhotoPrintStudio-1.0.1-win-x64.zip -Algorithm SHA256
-gh attestation verify .\PhotoPrintStudio-1.0.1-win-x64.zip --repo Jabofish/PhotoPrintStudio
+Get-FileHash .\PhotoPrintStudio-1.0.2-win-x64.zip -Algorithm SHA256
+gh attestation verify .\PhotoPrintStudio-1.0.2-win-x64.zip --repo Jabofish/PhotoPrintStudio
 ```
 
 ## 实际尺寸打印
 
-打印前确认版面纸张与驱动纸型一致。软件会检查照片框能否完整放进可打印区域。需要无边距精确打印时，请用同一种纸型和驱动设置核对测试卡。爱普生 L8050 可在驱动的无边距设置里选择「保持大小」。[打印校准步骤](docs/使用手册.md#二物理尺寸校准与热升华防吃边)
+打印前确认版面纸张与驱动纸型一致。软件会检查照片框能否完整放进可打印区域。未校准的无边距作业会提示可能的尺寸偏差，可按当前设置继续打印。需要无边距精确打印时，请用同一种纸型和驱动设置核对测试卡。爱普生 L8050 可在驱动的无边距设置里选择「保持大小」。[打印校准步骤](docs/使用手册.md#二物理尺寸校准与热升华防吃边)
 
 ## 从源代码构建
 

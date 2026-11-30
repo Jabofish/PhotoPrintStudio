@@ -8,9 +8,13 @@ on:
         required: true
         type: string
       publish:
-        description: "Publish the release immediately"
+        description: "Create a GitHub Release"
         type: boolean
         default: true
+      draft:
+        description: "Keep the release as a draft for verification"
+        type: boolean
+        default: false
 
 concurrency:
   group: windows-release
@@ -83,11 +87,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          PPS_RELEASE_DRAFT: ${{ inputs.draft }}
         run: |
           $version = $env:PPS_RELEASE_VERSION
           $base = "dist/PhotoPrintStudio-$version-win-x64"
           $notes = "docs/releases/$version.md"
           $releaseNotes = if (Test-Path -LiteralPath $notes) { @('--notes-file', $notes) }
             else { @('--notes', 'Windows x64 便携版。完整解压后运行 PhotoPrintStudio.exe。ZIP 由 GitHub Actions 构建，附 SHA-256 和构建来源证明。') }
-          gh release create "v$version" "$base.zip" "$base.sha256" --target $env:GITHUB_SHA --title "光影印坊 $version" @releaseNotes
+          [string[]]$releaseMode = if ($env:PPS_RELEASE_DRAFT -eq 'true') { '--draft' }
+          gh release create "v$version" "$base.zip" "$base.sha256" --target $env:GITHUB_SHA --title "光影印坊 $version" @releaseNotes @releaseMode
           exit $LASTEXITCODE

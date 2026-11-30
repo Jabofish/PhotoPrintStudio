@@ -1,5 +1,6 @@
 ﻿using System.IO;
 using System.Windows;
+using System.Windows.Threading;
 using PhotoPrintStudio.App.Helpers;
 using PhotoPrintStudio.App.ViewModels;
 
@@ -9,7 +10,7 @@ public partial class App : Application
 {
     private MainViewModel? _vm;
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             LogFatalCrash("AppDomain", args.ExceptionObject as Exception);
@@ -39,20 +40,22 @@ public partial class App : Application
             bool isSmokeTest = e.Args.Contains("--smoke-test");
             var shutdownMode = ShutdownMode;
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            _vm = new MainViewModel(checkRecovery: !isSmokeTest);
-            if (_vm.IsStartupCancelled)
-            {
-                Shutdown();
-                return;
-            }
-            var window = new MainWindow(_vm, confirmOnClose: !isSmokeTest);
+            var vm = _vm = new MainViewModel(checkRecovery: !isSmokeTest, deferStartup: true);
+            var window = new MainWindow(vm, confirmOnClose: !isSmokeTest);
             MainWindow = window;
             window.Show();
             ShutdownMode = shutdownMode;
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (!window.IsLoaded) return;
+            if (!await vm.InitializeWorkspaceAsync(checkRecovery: !isSmokeTest))
+            {
+                if (window.IsLoaded) Shutdown();
+                return;
+            }
 
             if (e.Args.Length >= 2 && e.Args[0] == "--smoke-test")
             {
-                _ = SmokeTestRunner.RunAsync(window, _vm, e.Args[1], LogFatalCrash);
+                _ = SmokeTestRunner.RunAsync(window, vm, e.Args[1], LogFatalCrash);
             }
         }
         catch (Exception ex)
@@ -69,7 +72,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _vm?.SaveConfig();
+        if (_vm is { IsStartupWorkspaceBusy: false } vm) vm.SaveConfig();
         _vm?.Dispose();
         base.OnExit(e);
     }
